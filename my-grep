@@ -1,0 +1,1552 @@
+#!/usr/bin/env -S python3 -I -S
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""my-grep -- grep, transparently, that also searches the text of PDFs.
+
+Every option of BSD grep (the grep on PATH on macOS) means what it means to
+grep. A PDF among the files grep would search -- a file named *.pdf, in any
+case -- is searched in its text instead: pdftotext's output,
+cached per user under <DATA_BASE_DIR>/<user>/my-grep/text/ and keyed by the
+PDF's real path, mtime and size. Nothing is ever written beside a PDF.
+DATA_BASE_DIR and LOG_BASE_DIR come from the site file (read_site; /var/db
+and /var/log without it).
+-I keeps PYTHONPATH and the user's site out, -S skips site: the stdlib is
+all it uses.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from typing import IO, Callable, Final, Iterator, Literal, NoReturn, Sequence
+
+NAME: Final = "my-grep"
+VERSION: Final = "2.0"
+
+
+# ---------------------------------------------------------------------------
+# failure
+
+class MyGrepError(Exception):
+    """The tool's one failure; its code names the line that raised it."""
+
+    def __init__(self, code: str, msg: str, exit_code: int = 2) -> None:
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+        self.exit_code = exit_code   # 2, as grep's for an error
+
+
+def err(code: str, msg: str, exit_code: int = 2) -> NoReturn:
+    raise MyGrepError(code, msg, exit_code)
+
+
+# What the run is doing right now -- said when it is interrupted (Ctrl-C).
+PHASE = ["starting"]
+
+
+# ---------------------------------------------------------------------------
+# grep's command line
+
+Kind = Literal["select", "match", "output", "own"]
+Arg = Literal["none", "required", "optional"]
+
+
+@dataclass(frozen=True)
+class Opt:
+    """One grep option. `kind` says which grep run gets it: "select" chooses
+    the files (only the listing and run A), "match" and "output" go to every
+    search, "own" is my-grep's and goes to none. `same_as` is the long name
+    this one is a second spelling of."""
+    short: str
+    long: str
+    arg: Arg
+    kind: Kind
+    same_as: str = ""
+
+
+# The options of BSD grep 2.6 (macOS), from its man page. An option missing
+# here is refused, never guessed: whether it takes an argument decides which
+# word is the pattern and which are files.
+GREP_OPTS: Final[tuple[Opt, ...]] = (
+    Opt("A", "after-context", "required", "output"),
+    Opt("a", "text", "none", "match"),
+    Opt("B", "before-context", "required", "output"),
+    Opt("b", "byte-offset", "none", "output"),
+    Opt("C", "", "required", "output"),
+    Opt("", "context", "optional", "output"),
+    Opt("c", "count", "none", "output"),
+    Opt("", "colour", "optional", "output", "color"),
+    Opt("", "color", "optional", "output"),
+    Opt("D", "devices", "required", "select"),
+    Opt("d", "directories", "required", "select"),
+    Opt("E", "extended-regexp", "none", "match"),
+    Opt("e", "regexp", "required", "match"),
+    Opt("", "exclude", "required", "select"),
+    Opt("", "exclude-dir", "required", "select"),
+    Opt("F", "fixed-strings", "none", "match"),
+    Opt("f", "file", "required", "match"),
+    Opt("G", "basic-regexp", "none", "match"),
+    Opt("H", "", "none", "output"),
+    Opt("h", "no-filename", "none", "output"),
+    Opt("", "help", "none", "output"),       # answered by us: my-grep's usage
+    Opt("I", "", "none", "match"),
+    Opt("i", "ignore-case", "none", "match"),
+    Opt("y", "", "none", "match"),
+    Opt("", "include", "required", "select"),
+    Opt("", "include-dir", "required", "select"),
+    Opt("J", "bz2decompress", "none", "match"),
+    Opt("L", "files-without-match", "none", "output"),
+    Opt("l", "files-with-matches", "none", "output"),
+    Opt("", "label", "required", "output"),
+    Opt("", "mmap", "none", "match"),
+    Opt("M", "lzma", "none", "match"),
+    Opt("m", "max-count", "required", "output"),
+    Opt("n", "line-number", "none", "output"),
+    Opt("", "null", "none", "output"),
+    Opt("O", "", "none", "select"),
+    Opt("o", "only-matching", "none", "output"),
+    Opt("p", "", "none", "select"),
+    Opt("q", "quiet", "none", "output"),
+    Opt("", "silent", "none", "output"),
+    Opt("R", "recursive", "none", "select"),
+    Opt("r", "", "none", "select"),
+    Opt("S", "", "none", "select"),
+    Opt("s", "no-messages", "none", "output"),
+    Opt("U", "binary", "none", "match"),
+    Opt("u", "", "none", "match"),
+    Opt("V", "version", "none", "output"),
+    Opt("v", "invert-match", "none", "match"),
+    Opt("w", "word-regexp", "none", "match"),
+    Opt("x", "line-regexp", "none", "match"),
+    Opt("z", "null-data", "none", "match"),
+    Opt("X", "xz", "none", "match"),
+    Opt("Z", "decompress", "none", "match"),
+    Opt("", "binary-files", "required", "match"),
+    Opt("", "line-buffered", "none", "output"),
+    # my-grep's own: options like any other, so a word that is an option's
+    # argument (-e --verbose) stays that argument
+    Opt("", "verbose", "none", "own"),
+    Opt("", "debug", "none", "own"),
+)
+GREP_KINDS: Final[tuple[Kind, ...]] = ("select", "match", "output")
+SHORT: Final = {o.short: o for o in GREP_OPTS if o.short}
+LONG: Final = {o.long: o for o in GREP_OPTS if o.long}
+
+
+def _opt(name: str) -> Opt:
+    return SHORT[name] if len(name) == 1 else LONG[name]
+
+
+@dataclass(frozen=True)
+class Given:
+    """One grep option as given, and the words that pass it on unchanged."""
+    opt: Opt
+    value: str
+    words: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Search:
+    """A grep command line, read the way grep reads it."""
+    opts: tuple[Given, ...]      # a positional pattern is here as `-e PATTERN`
+    operands: tuple[str, ...]    # the FILE/DIR words; empty: grep reads stdin
+    has_pattern: bool
+    null: bool                   # --null or my-grep's -0
+
+    def has(self, *names: str) -> bool:
+        want = {_opt(n) for n in names}
+        return any(g.opt in want for g in self.opts)
+
+    def words(self, *kinds: Kind) -> list[str]:
+        return [w for g in self.opts if g.opt.kind in kinds for w in g.words]
+
+    @property
+    def recursive(self) -> bool:
+        return self.has("R", "r") or any(
+            g.opt is _opt("d") and g.value == "recurse" for g in self.opts)
+
+    @property
+    def show_names(self) -> bool:
+        """Does grep print a file name before each line? As grep decides it."""
+        last = [g.opt.short for g in self.opts if g.opt.short in ("H", "h")]
+        if last:
+            return last[-1] == "H"
+        return self.recursive or len(self.operands) > 1
+
+
+# The table above is BSD grep's, the only grep supported: GNU's reads some
+# of these letters differently (its -Z is --null) and lacks others.
+NOT_AN_OPTION: Final = (f"not an option of BSD grep 2.6 (macOS's, the one {NAME} knows) "
+                        f"nor of {NAME}; see {NAME} --help")
+
+
+# my-grep's commands: the first word that is not --verbose or --debug.
+COMMANDS: Final = ("run-tests", "cleanup")
+
+
+def _long(name: str) -> Opt:
+    """A long option by its name or, for grep's, a unique prefix of it, as
+    getopt_long: a prefix of one option's two spellings is unique (--col),
+    and my-grep's own take no prefix away from grep's (--ver)."""
+    if name in LONG:
+        return LONG[name]
+    if name in COMMANDS:
+        err("00016", f"'--{name}' is a command of its own, not an option of a search: it "
+                     f"stands first, after --verbose or --debug only; see {NAME} --help")
+    hits = [o for n, o in LONG.items() if n.startswith(name) and o.kind != "own"]
+    if len({o.same_as or o.long for o in hits}) == 1:
+        return hits[0]
+    if hits:
+        err("00001", f"option '--{name}' is ambiguous: "
+                     + ", ".join(f"--{o.long}" for o in hits))
+    err("00002", f"unknown option '--{name}' -- {NOT_AN_OPTION}")
+
+
+def parse(argv: Sequence[str]) -> Search:
+    """Read grep's arguments as grep does: options anywhere until `--`,
+    clustered short options, `-NUM` for context, long options by prefix."""
+    opts: list[Given] = []
+    positional: list[str] = []
+    null = False
+    only_operands = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        i += 1
+        if only_operands or a == "-" or not a.startswith("-"):
+            positional.append(a)
+        elif a == "--":
+            only_operands = True
+        elif a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            o = _long(name)
+            if o.arg == "none":
+                if eq:
+                    err("00003", f"option '--{o.long}' takes no argument (given '{a}')")
+                words: tuple[str, ...] = (f"--{o.long}",)
+            elif o.arg == "required" and not eq:
+                if i >= len(argv):
+                    err("00004", f"option '--{o.long}' needs an argument")
+                val = argv[i]
+                i += 1
+                words = (f"--{o.long}={val}",)
+            else:
+                words = (f"--{o.long}={val}",) if eq else (f"--{o.long}",)
+            null = null or o is _opt("null")
+            opts.append(Given(o, val, words))
+        else:
+            j = 1
+            while j < len(a):
+                ch = a[j]
+                # -NUM: grep's context. -0 is OURS, --null (as xargs -0), the
+                # one option that does not mean grep's: its context 0 is -C 0.
+                if ch.isdigit():
+                    k = j
+                    while k < len(a) and a[k].isdigit():
+                        k += 1
+                    num = a[j:k]
+                    j = k
+                    if num == "0":
+                        null = True
+                        opts.append(Given(_opt("null"), "", ("--null",)))
+                    else:
+                        opts.append(Given(_opt("C"), num, ("-C", num)))
+                    continue
+                o = SHORT.get(ch)
+                if o is None:
+                    err("00005", f"unknown option '-{ch}' (in '{a}') -- {NOT_AN_OPTION}")
+                if o.arg == "none":
+                    opts.append(Given(o, "", (f"-{ch}",)))
+                    j += 1
+                    continue
+                val = a[j + 1:]
+                if not val:
+                    if i >= len(argv):
+                        err("00006", f"option '-{ch}' needs an argument")
+                    val = argv[i]
+                    i += 1
+                opts.append(Given(o, val, (f"-{ch}", val)))
+                break
+    has_pattern = any(g.opt in (_opt("e"), _opt("f")) for g in opts)
+    if not has_pattern and positional:
+        opts.append(Given(_opt("e"), positional[0], ("-e", positional[0])))
+        positional = positional[1:]
+        has_pattern = True
+    return Search(tuple(opts), tuple(positional), has_pattern, null)
+
+
+# ---------------------------------------------------------------------------
+# commands, output
+
+def need(cmd: str, why: str) -> str:
+    path = shutil.which(cmd)
+    if path is None:
+        err("00007", f"'{cmd}' is not on PATH -- {why}")
+    return path
+
+
+def _grep_name() -> str:
+    return shutil.which("grep") or "grep, not on PATH"
+
+
+VRB = [False]
+DBG = [False]
+
+
+def say(line: str) -> None:
+    """-V narration: on stderr, so stdout stays grep's result."""
+    if VRB[0]:
+        sys.stderr.write(f" >>> {line}\n")
+
+
+def dbg(line: str) -> None:
+    if DBG[0]:
+        sys.stderr.write(f" ~~~ {line}\n")
+
+
+def warn(line: str) -> None:
+    sys.stderr.write(f"{NAME}: {line}\n")
+
+
+def run(cmd: list[str], inp: int | None = None, out: int | None = None,
+        errs: int | None = None) -> subprocess.CompletedProcess[bytes]:
+    """Run a command, echoing it under --verbose; a stream left None is
+    ours, so grep's output and messages reach the caller unchanged."""
+    say(shlex.join(cmd))
+    sys.stdout.flush()
+    return subprocess.run(cmd, stdin=inp, stdout=out, stderr=errs)
+
+
+# ---------------------------------------------------------------------------
+# the cache
+
+How = Literal["cached", "extracted", "failed", "failed-cached"]
+
+
+@dataclass(frozen=True)
+class Text:
+    """The text of one PDF version, or why there is none."""
+    path: str        # the cache entry; "" when there is no text
+    how: How
+    why: str = ""
+
+
+# The ONE site path in this tool; the suite points it at a check's own file.
+_site_conf = "/LINKS/default/site.conf"
+
+
+@dataclass(frozen=True)
+class Site:
+    """The site's base directories, from the site file; without it the
+    neutral ones."""
+    data_base_dir: str = "/var/db"
+    log_base_dir: str = "/var/log"
+
+
+_SITE_LINE: Final = re.compile(r"""([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|(\S*))""")
+
+
+# The text, or None when plainly not there; anything else raises OSError --
+# never "does it exist?" first: that answers "no" when a folder on the way
+# cannot be searched, and an outsider would get the neutral values.
+def site_conf_text(path: str) -> str | None:
+    try:
+        with open(path) as fh:
+            return fh.read()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise                                # a link to nothing
+        return None
+
+
+def read_site() -> Site:
+    """The site file: plain KEY="value" lines, parsed and never run. Not
+    there: the neutral values. There but unreadable (a folder on the way it
+    cannot search, a link to nothing) or not plain: an error -- the neutral
+    values would keep this user's cache apart from everyone else's. Never
+    the environment: a root shell, launchd and a login shell would each see
+    different values."""
+    try:
+        text = site_conf_text(_site_conf)
+    except OSError as e:
+        raise MyGrepError("00008", f"cannot read {_site_conf} ({e.strerror}) -- the site "
+                                   f"file, which says where the cache is kept") from e
+    if text is None:
+        return Site()
+    names: dict[str, str] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = _SITE_LINE.fullmatch(s)
+        if m is None or "$" in s or "`" in s:
+            err("00009", f"{_site_conf}:{n}: not a plain KEY=\"value\" line -- the site "
+                         f"file is read, never run: {s[:60]}")
+        names[m.group(1)] = next(g for g in m.groups()[1:] if g is not None)
+    return Site(data_base_dir=names.get("DATA_BASE_DIR") or Site.data_base_dir,
+                log_base_dir=names.get("LOG_BASE_DIR") or Site.log_base_dir)
+
+
+def _user() -> str:
+    """The user it runs as -- never $USER, which an environment kept across
+    a change of user still names the old one by."""
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return str(os.geteuid())
+
+
+def state_root_default() -> str:
+    return os.path.join(read_site().data_base_dir, _user(), NAME)
+
+
+def log_root_default() -> str:
+    return os.path.join(read_site().log_base_dir, _user())
+
+
+def text_dir(root: str) -> str:
+    return os.path.join(root, "text")
+
+
+def open_cache(root: str) -> None:
+    """Make the cache directory; the per-user tree above it is not ours."""
+    parent = os.path.dirname(root)
+    if not os.path.isdir(parent):
+        err("00010", f"{parent} does not exist -- your state directory, where the PDFs' "
+                     f"text is cached. Create it once, as root: "
+                     + shlex.join(["install", "-d", "-m", "700", "-o", _user(), parent]))
+    # the cache takes the tree's mode: a directory as the per-user directory,
+    # a file the same without x (750 and 640, or 700 and 600), so a site that
+    # keeps that tree's modes uniform finds nothing to change
+    os.umask(0o777 & ~(os.stat(parent).st_mode & 0o777))
+    try:
+        os.makedirs(text_dir(root), exist_ok=True)
+    except OSError as e:
+        raise MyGrepError("00011", f"cannot create {text_dir(root)}: {e.strerror}") from e
+
+
+def pages_path(txt: str) -> str:
+    """The page map of a cached text: one number per page, its lines."""
+    return txt[:-len(".txt")] + ".pages"
+
+
+def text_of(root: str, pdf: str, pdftotext: str) -> Text:
+    """The cached text of `pdf`, extracted first when this version has none.
+    The key is the REAL path (one entry for /docs/x and its real path), the
+    mtime in ns and the size; an older entry of the same path is removed.
+    An entry is the text WITHOUT the form feed pdftotext ends each page
+    with -- grep must see a page's first line as any other -- and its page
+    map, which keeps what the form feeds said."""
+    try:
+        real = os.path.realpath(pdf)
+        st = os.stat(real)
+    except OSError as e:
+        return Text("", "failed", e.strerror or str(e))
+    h = hashlib.sha256(os.fsencode(real)).hexdigest()
+    shard = os.path.join(text_dir(root), h[:2])
+    stem = f"{h}.{st.st_mtime_ns}.{st.st_size}"
+    txt = os.path.join(shard, stem + ".txt")
+    failed = os.path.join(shard, stem + ".failed")
+    dbg(f"{pdf} -> {txt}")
+    if os.path.exists(txt) and os.path.exists(pages_path(txt)):
+        os.utime(txt)                    # "last used", for --cleanup
+        return Text(txt, "cached")
+    if os.path.exists(failed):
+        os.utime(failed)
+        return Text("", "failed-cached", "pdftotext failed on this version before")
+    os.makedirs(shard, exist_ok=True)
+    tmp = os.path.join(shard, f".tmp.{os.getpid()}.{h}")
+    tmp_pages = tmp + ".pages"
+    try:
+        p = run([pdftotext, real, tmp], subprocess.DEVNULL, subprocess.DEVNULL, subprocess.PIPE)
+        if p.returncode == 0:
+            with open(tmp, "rb") as f:
+                parts = [x + b"\n" if x and not x.endswith(b"\n") else x
+                         for x in f.read().split(b"\f")]
+            with open(tmp_pages, "w") as f:
+                f.write("".join("%d\n" % x.count(b"\n") for x in parts))
+            with open(tmp, "wb") as f:
+                f.write(b"".join(parts))
+            # atomic, the text last: a text there has its page map
+            os.replace(tmp_pages, pages_path(txt))
+            os.replace(tmp, txt)
+            keep, got = (txt, pages_path(txt)), Text(txt, "extracted")
+        else:
+            first = p.stderr.decode(errors="replace").strip().splitlines()[:1]
+            with open(failed, "w"):
+                pass
+            keep, got = (failed,), Text("", "failed", f"pdftotext rc {p.returncode}"
+                                        + (f": {first[0]}" if first else ""))
+    finally:
+        for t in (tmp, tmp_pages):
+            if os.path.exists(t):
+                os.unlink(t)
+    for name in os.listdir(shard):
+        if name.startswith(h + ".") and os.path.join(shard, name) not in keep:
+            os.unlink(os.path.join(shard, name))     # an older version's
+    return got
+
+
+def pages_of(txt: str) -> list[tuple[int, int]]:
+    """(page, line on that page) for each line of a cached text."""
+    out: list[tuple[int, int]] = []
+    with open(pages_path(txt)) as f:
+        for page, lines in enumerate(f, 1):
+            out += [(page, line) for line in range(1, int(lines) + 1)]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# a search
+
+EXCLUDE_PDFS: Final = "--exclude=*.[pP][dD][fF]"
+NO_EXCLUDE: Final[list[str]] = []
+
+def context_on(s: Search) -> bool:
+    """Does grep print context lines, and so "--" between two groups? As
+    grep reads them: of -A, -B, -C and --context (2 without a number) the
+    last one given for a side wins, and 0 on both sides is no context."""
+    after = before = 0
+    for g in s.opts:
+        if g.opt.short in ("A", "B", "C") or g.opt.long == "context":
+            n = int(g.value) if g.value.isdigit() else 2 if g.value == "" else 0
+            if g.opt.short != "B":
+                after = n
+            if g.opt.short != "A":
+                before = n
+    return after + before > 0
+
+
+def search(s: Search, argv_grep: list[str], root: Callable[[], str]) -> int:
+    """grep over the non-PDF files (run A), then over the PDFs' texts (run
+    B), the PDFs' names put back in place of their cache entries. The cache
+    root is asked for only when there are PDFs."""
+    grep = need("grep", f"{NAME} runs it for every search")
+    operands = list(s.operands)
+    if not s.has_pattern or (not operands and not s.recursive):
+        PHASE[0] = "running grep"
+        return run([grep, *argv_grep]).returncode     # nothing for us to add
+    if not operands:
+        operands = ["."]                 # grep -r without a FILE searches "."
+
+    PHASE[0] = "listing the files"
+    files: list[str] = []
+    to_list = [o for o in operands if o != "-"]      # "-" is stdin: never a PDF
+    if to_list:
+        listed = run([grep, *s.words("select"), "-l", "--null", "-e", "", "--", *to_list],
+                     subprocess.DEVNULL, subprocess.PIPE, subprocess.DEVNULL)
+        files = [os.fsdecode(f) for f in listed.stdout.split(b"\0") if f]
+    pdfs = [f for f in files if f.lower().endswith(".pdf")]
+    names = s.show_names
+    rcs: list[int] = []
+
+    # Run A keeps a walk off the PDFs with --exclude. grep applies that to
+    # the operands too, and would drop, without a word, a FILE named *.pdf
+    # that was not listed (one that is not there): such an operand goes to a
+    # grep without it, which says what grep says. With no walk, all do.
+    listed_pdfs = set(pdfs)
+    rest = [o for o in operands if o not in listed_pdfs]
+    plain = [o for o in rest
+             if not s.recursive or (o.lower().endswith(".pdf") and not os.path.isdir(o))]
+    walked = [o for o in rest if o not in plain]
+    for ops, exclude in ((walked, [EXCLUDE_PDFS]), (plain, NO_EXCLUDE)):
+        if not ops:
+            continue
+        PHASE[0] = "searching the files that are not PDFs"
+        a = run([grep, *s.words(*GREP_KINDS), *(["-H"] if names else []),
+                 *exclude, "--", *ops])
+        rcs.append(a.returncode)
+        if a.returncode == 0 and s.has("q", "quiet", "silent"):
+            return 0
+
+    if pdfs:
+        # grep puts "--" between two files' context groups: here that is
+        # between run A's last group and the PDFs' first
+        lead = b"--\n" if 0 in rcs and context_on(s) else b""
+        rcs.append(search_pdfs(s, grep, pdfs, root(), names, lead))
+    if s.has("q", "quiet", "silent") and 0 in rcs:
+        return 0
+    if 2 in rcs:
+        return 2
+    return 0 if 0 in rcs else 1
+
+
+def records(stream: IO[bytes], end: bytes) -> Iterator[bytes]:
+    """The stream's records without their terminator `end` (one byte), each
+    as soon as it is complete; a last one without terminator too."""
+    if end == b"\n":
+        for raw in stream:
+            yield raw[:-1] if raw.endswith(end) else raw
+        return
+    left = b""
+    for raw in stream:                   # a NUL-ended record may hold newlines
+        *done, left = (left + raw).split(end)
+        yield from done
+    if left:
+        yield left
+
+
+def search_pdfs(s: Search, grep: str, pdfs: list[str], root: str, names: bool,
+                lead: bytes) -> int:
+    """Run B: grep over the cached texts, each line given back its PDF.
+    `lead` is written before the first line, if there is one."""
+    PHASE[0] = "extracting the PDFs' text"
+    pdftotext = need("pdftotext", "it extracts the text of PDFs (Homebrew: poppler)")
+    open_cache(root)
+    shown: dict[str, str] = {}
+    failed = 0
+    count: dict[How, int] = {"cached": 0, "extracted": 0, "failed": 0, "failed-cached": 0}
+    for pdf in pdfs:
+        t = text_of(root, pdf, pdftotext)
+        count[t.how] += 1
+        if t.path:
+            # a PDF given twice (by two names, or one name twice) is searched
+            # twice, as grep does a text file: its entry under another
+            # spelling of the same path, so each result finds its name
+            d, base = os.path.split(t.path)
+            path = t.path
+            while path in shown:
+                d = os.path.join(d, ".")
+                path = os.path.join(d, base)
+            shown[path] = pdf
+        else:
+            failed += 1
+            if not s.has("s", "no-messages"):
+                warn(f"{pdf}: no text ({t.why})")
+    say(f"{len(pdfs)} PDF(s): {count['cached']} cached, {count['extracted']} extracted, "
+        f"{failed} without text ({count['failed-cached']} known from before)")
+    if not shown:
+        return 2
+
+    PHASE[0] = "searching the PDFs' text"
+    tdir = os.fsencode(text_dir(root))
+    entry = re.compile(re.escape(tdir) + rb"/[0-9a-f]{2}(?:/\.)*/[0-9a-f]{64}\.\d+\.\d+\.txt")
+    head = re.compile(rb"(" + entry.pattern + rb")([:-]?)(.*)", re.S)
+    counting = s.has("c", "count")
+    numbered = s.has("n", "line-number") and not counting
+    listing = s.has("l", "L", "files-with-matches", "files-without-match")
+    if listing or counting:
+        lead = b""                       # names and counts have no groups
+    # -z: grep ends a line with a NUL -- a count, a name, an -o match and
+    # the "--" between context groups still with a newline
+    nul = s.has("z", "null-data") and not (listing or s.has("c", "count", "o", "only-matching"))
+    end = b"\0" if nul else b"\n"
+    pages: dict[str, list[tuple[int, int]]] = {}
+    out = sys.stdout.buffer
+    tty = out.isatty()
+    # a line at once: on a terminal, and where --line-buffered asks for it
+    at_once = tty or s.has("line-buffered")
+    keep = [w for g in s.opts if g.opt not in (_opt("null"), _opt("H"), _opt("h"))
+            for w in g.words if g.opt.kind in ("match", "output")]
+    if tty:                              # grep's "auto" sees our pipe, not the terminal
+        keep = ["--color=always" if w in ("--color", "--colour", "--color=auto", "--colour=auto")
+                else w for w in keep]
+    cmd = [grep, *keep, "-H", "--", *shown]
+    say(shlex.join(cmd))
+    with tempfile.TemporaryFile() as errf:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf)
+        assert p.stdout is not None
+        for line in records(p.stdout, end):
+            out.write(lead)
+            lead = b""
+            if nul and line.startswith(b"--\n"):
+                out.write(b"--\n")
+                line = line[3:]
+            m = head.fullmatch(line)
+            if m is None:                # "--" between context groups
+                out.write(entry.sub(lambda e: os.fsencode(shown[os.fsdecode(e.group(0))]), line) + end)
+                continue
+            path, sep, rest = os.fsdecode(m.group(1)), m.group(2), m.group(3)
+            name = os.fsencode(shown[path])
+            if listing:
+                out.write(name + (b"\0" if s.null else b"\n"))
+                continue
+            if numbered:
+                n = re.match(rb"(\d+)([:-])", rest)
+                if n is not None:
+                    i = int(n.group(1))
+                    if s.has("z", "null-data"):      # to -z the text is one line
+                        pg, ln = 1, i
+                    else:
+                        if path not in pages:
+                            pages[path] = pages_of(path)
+                        pg, ln = pages[path][i - 1]
+                    rest = b"P%d.L%d" % (pg, ln) + n.group(2) + rest[n.end():]
+            # --null: a NUL after the name -- but ":" before a count, as grep
+            after = b"\0" if s.null and not counting else sep
+            out.write((name + after if names else b"") + rest + end)
+            if at_once:
+                out.flush()
+        rc = p.wait()
+        out.flush()
+        errf.seek(0)
+        for raw in errf:
+            sys.stderr.buffer.write(
+                entry.sub(lambda e: os.fsencode(shown[os.fsdecode(e.group(0))]), raw))
+    # grep -q: a match is rc 0 whatever file could not be read
+    quiet_hit = rc == 0 and s.has("q", "quiet", "silent")
+    return 2 if failed and not quiet_hit else rc
+
+
+# ---------------------------------------------------------------------------
+# --cleanup
+
+AGE_UNITS: Final = {"d": 1, "w": 7, "m": 30, "y": 365}
+TMP_STALE_S: Final = 3600    # no run is still writing a temp file after an hour
+
+
+def cleanup(args: list[str], root: str) -> int:
+    """`--cleanup <age> [go]`: count (or, with go, remove) the cache entries
+    unused for longer than <age> -- the cached texts, and the markers of
+    PDFs pdftotext could not read -- and the temp files a killed run left;
+    --verbose lists them."""
+    if not args or len(args) > 2 or (len(args) == 2 and args[1] != "go"):
+        err("00012", f"usage: {NAME} --cleanup <age> [go]   (age: 90d, 12w, 6m, 1y)")
+    m = re.fullmatch(r"(\d+)([dwmy])", args[0])
+    if m is None:
+        err("00013", f"--cleanup: '{args[0]}' is no age -- a number and a unit: "
+                     f"90d, 12w, 6m (30 days) or 1y")
+    go = len(args) == 2
+    age = args[0]
+    limit = int(m.group(1)) * AGE_UNITS[m.group(2)] * 86400
+    PHASE[0] = "looking for unused cache entries"
+    now = time.time()
+    old: list[tuple[str, int]] = []
+    marks: list[str] = []
+    tmps: list[str] = []
+    maps: list[str] = []         # page maps: of an old text, or without one
+    tdir = text_dir(root)
+    if not os.path.isdir(tdir):
+        sys.stdout.write(f"nothing to remove: no cache yet ({tdir} does not exist)\n")
+        return 0
+    for shard in sorted(os.listdir(tdir)):
+        sdir = os.path.join(tdir, shard)
+        for name in sorted(os.listdir(sdir)):
+            path = os.path.join(sdir, name)
+            st = os.lstat(path)
+            if name.startswith(".tmp."):
+                if now - st.st_mtime > TMP_STALE_S:
+                    tmps.append(path)
+            elif now - st.st_mtime <= limit:
+                continue
+            elif name.endswith(".failed"):
+                marks.append(path)
+            elif name.endswith(".pages"):
+                if not os.path.exists(path[:-len(".pages")] + ".txt"):
+                    maps.append(path)
+            else:
+                old.append((path, st.st_size))
+                if os.path.exists(pages_path(path)):
+                    maps.append(pages_path(path))
+    gone = [p for p, _ in old] + maps + marks + tmps
+    for path in gone:
+        if VRB[0]:
+            sys.stdout.write(f"   > {path}\n")
+    mb = sum(n for _, n in old) / 1e6
+    what = (f"{len(old)} cached text(s) ({mb:.1f} MB) and {len(marks)} marker(s) of an "
+            f"unreadable PDF unused for {age}+, {len(tmps)} temp file(s) older than an "
+            f"hour, in {tdir}")
+    if not gone:
+        sys.stdout.write(f"nothing to remove: 0 cached texts and 0 markers unused for {age}+, "
+                         f"0 temp files, in {tdir}\n")
+        return 0
+    if not go:
+        sys.stdout.write(f"would remove {what} -- add 'go' to remove them\n")
+        return 0
+    PHASE[0] = "removing unused cache entries"
+    for path in gone:
+        os.unlink(path)
+    sys.stdout.write(f"removed {what}\n")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# --version, --help
+
+def build_id() -> str:
+    """A hash of the running file: two installs compare by their --version."""
+    with open(os.path.realpath(__file__), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:12]
+
+
+USAGE: Final = f"""\
+usage: {NAME} [--verbose] [--debug] [GREP OPTIONS] [<PATTERN>] [<FILE|DIR>...]
+       {NAME} --cleanup <AGE> [go]
+       {NAME} --run-tests [<FILTER>]
+       {NAME} --help
+
+BSD grep 2.6 (macOS's), with the same options and the same meaning, that
+also searches PDFs: a file named *.pdf (in any case) among the files grep would
+search is searched in its text. The text comes from pdftotext and is cached
+in <DATA_BASE_DIR>/<user>/{NAME}/text/, one entry per PDF real path (a
+link and its target share one), mtime and size -- nothing is written beside
+a PDF. DATA_BASE_DIR comes from {_site_conf}
+(/var/db without it).
+With no FILE (and no -r), grep reads stdin, untouched.
+
+PDF results come after the other files' results. With -n, a PDF line is
+numbered P<page>.L<line on that page>: x.pdf:P3.L12:text. -b counts the
+bytes of the extracted text, and to -z that text is one line.
+
+{NAME}'s own options (-D is grep's --devices, never --debug); --cleanup
+and --run-tests are commands, the first word after --verbose or --debug:
+  --verbose            also print, on stderr, each grep command before it
+                       runs and how many PDF texts were cached or extracted
+  --debug              --verbose, plus how the arguments were read and each
+                       PDF's cache entry
+  -0                   --null, a NUL after each file name (as xargs -0) --
+                       the one option that is not grep's: its -0, a context
+                       of 0 lines, is -C 0 here
+  -V, --version        {NAME}'s version and build id, then grep's own
+  --cleanup <AGE>      say how many cache entries (texts, and markers of
+                       unreadable PDFs) were unused for longer than AGE
+                       (90d, 12w, 6m = 180 days, 1y) and how many temp
+                       files are older than an hour; --verbose lists them;
+                       changes nothing
+  --cleanup <AGE> go   remove exactly those
+  --run-tests [FILTER] run the built-in tests (those whose title contains
+                       FILTER; all if omitted)
+  --help               this text (an option that is refused is refused
+                       first)
+
+Commands come from PATH: grep -- BSD grep, whose options these are; GNU
+grep is not supported -- and pdftotext (poppler's).
+A PDF pdftotext cannot read is reported on stderr (unless -s) and makes the
+exit status 2, like a file grep cannot read; the other results still print.
+"""
+
+
+# ---------------------------------------------------------------------------
+# main
+
+def internal_error(log_root: str) -> int:
+    """An exception nothing expected: one line on stderr, the trace in a file."""
+    import traceback
+    e = sys.exc_info()[1]
+    d = log_root if os.path.isdir(log_root) else tempfile.gettempdir()
+    path = os.path.join(d, f"{NAME}.trace")
+    try:
+        with open(path, "w") as f:
+            f.write(f"{NAME} {VERSION} (build {build_id()}) while {PHASE[0]}\n")
+            traceback.print_exc(file=f)
+        where = f"the trace is in {path}"
+    except OSError:
+        where = "the trace could not be written"
+    sys.stderr.write(f"ERROR 00014 [70]: internal error while {PHASE[0]}: "
+                     f"{type(e).__name__}: {e} -- {where}\n")
+    return 70
+
+
+def main(argv: Sequence[str], state_root: str = "", log_root: str = "") -> int:
+    """One command line. The roots default to the per-user ones; the suite
+    points them at temporary directories. They are read when first needed,
+    so --help and -V work whatever the site file holds."""
+    def root() -> str:
+        return state_root or state_root_default()
+
+    def logs() -> str:
+        try:
+            return log_root or log_root_default()
+        except MyGrepError:
+            return tempfile.gettempdir()     # the trace still goes somewhere
+    try:
+        return _main(list(argv), root)
+    except MyGrepError as e:
+        sys.stderr.write(f"ERROR {e.code} [{e.exit_code}]: {e.msg}\n")
+        return e.exit_code
+    except KeyboardInterrupt:
+        # every cache write is a rename, so nothing is half-written
+        sys.stderr.write(f"{NAME}: interrupted (Ctrl-C) while {PHASE[0]} -- the cache "
+                         f"holds no partial text; run it again\n")
+        return 130
+    except Exception:
+        return internal_error(logs())
+
+
+def _main(args: list[str], root: Callable[[], str]) -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)    # `| head` ends us as it ends grep
+    VRB[0] = DBG[0] = False
+    # --run-tests and --cleanup are commands of their own, the first word
+    # that is not --verbose or --debug; those two may stand anywhere in them
+    own = ("--verbose", "--debug")
+    lead = 0
+    while lead < len(args) and args[lead] in own:
+        lead += 1
+    if args[lead:lead + 1] in ([f"--{c}"] for c in COMMANDS):
+        VRB[0] = any(a in own for a in args)
+        DBG[0] = "--debug" in args
+        rest = [a for a in args[lead + 1:] if a not in own]
+        if args[lead] == "--run-tests":
+            return run_tests(rest[0] if rest else "")
+        return cleanup(rest, root())
+    PHASE[0] = "reading the arguments"
+    s = parse(args)
+    VRB[0] = s.has("verbose", "debug")
+    DBG[0] = s.has("debug")
+    dbg("options: " + " ".join(shlex.join(g.words) for g in s.opts))
+    dbg("operands: " + shlex.join(s.operands))
+    argv_grep = [*s.words(*GREP_KINDS), "--", *s.operands]
+    if s.has("help"):
+        sys.stdout.write(USAGE)
+        return 0
+    if s.has("V"):
+        sys.stdout.write(f"{NAME} {VERSION} (build {build_id()})\n")
+        sys.stdout.flush()
+        return run([need("grep", "it answers -V"), "-V"]).returncode
+    PHASE[0] = "running grep"
+    return search(s, argv_grep, root)
+
+
+# ---------------------------------------------------------------------------
+# --run-tests
+
+class T:
+    """What a check gets: its own directory and the verdict helpers."""
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, what: str) -> None:
+        sys.stdout.write(f"  ok   {what}\n")
+        self.passed += 1
+
+    def bad(self, what: str) -> None:
+        sys.stdout.write(f"  FAIL {what}\n")
+        self.failed += 1
+
+    def is_(self, what: str, got: object, want: object) -> None:
+        if got == want:
+            self.ok(what)
+        else:
+            self.bad(f"{what} (want {want!r}, got {got!r})")
+
+    def has(self, what: str, text: str, part: str) -> None:
+        if part in text:
+            self.ok(what)
+        else:
+            self.bad(f"{what} (no {part!r} in {text!r})")
+
+    @property
+    def state(self) -> str:
+        return os.path.join(self.root, "state", NAME)
+
+    @property
+    def tree(self) -> str:
+        return os.path.join(self.root, "tree")
+
+    def setup(self) -> None:
+        os.makedirs(self.tree)
+        os.makedirs(os.path.dirname(self.state))
+        os.makedirs(os.path.join(self.root, "log"))
+        os.makedirs(os.path.join(self.root, "bin"))
+
+    @property
+    def site(self) -> str:
+        return os.path.join(self.root, "site.conf")
+
+    def proc(self, args: Sequence[str], stdin: bytes | None = None,
+             roots: bool = True) -> "subprocess.Popen[bytes]":
+        """The tool in a process of its own, its roots in this check's dir --
+        or, roots=False, from the site file: this check's, never the machine's."""
+        env = dict(os.environ)
+        env["PATH"] = os.path.join(self.root, "bin") + os.pathsep + env.get("PATH", "")
+        state, log = (self.state, os.path.join(self.root, "log")) if roots else ("", "")
+        return subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", "-c", LOADER, os.path.realpath(__file__),
+             state, log, self.site, *args],
+            cwd=self.tree, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL)
+
+    def run(self, *args: str, stdin: bytes | None = None, roots: bool = True) -> tuple[int, str, str]:
+        p = self.proc(args, stdin, roots)
+        out, e = p.communicate(stdin)
+        return p.returncode, out.decode(errors="surrogateescape"), e.decode(errors="surrogateescape")
+
+    def grep(self, *args: str, stdin: bytes | None = None) -> tuple[int, str]:
+        p = subprocess.run([_grep_name(), *args], cwd=self.tree, input=stdin,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=None if stdin is not None else subprocess.DEVNULL)
+        return p.returncode, p.stdout.decode(errors="surrogateescape")
+
+    def write(self, rel: str, data: bytes) -> str:
+        path = os.path.join(self.tree, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def wrap_pdftotext(self, body: str = "") -> str:
+        """A pdftotext in front of the real one that counts its calls."""
+        count = os.path.join(self.root, "pdftotext.calls")
+        real = shutil.which("pdftotext") or "pdftotext"
+        path = os.path.join(self.root, "bin", "pdftotext")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/dash\necho x >> {shlex.quote(count)}\n"
+                    + (body or f'exec {shlex.quote(real)} "$@"\n'))
+        os.chmod(path, 0o755)
+        return count
+
+    def calls(self) -> int:
+        try:
+            with open(os.path.join(self.root, "pdftotext.calls")) as f:
+                return len(f.readlines())
+        except FileNotFoundError:
+            return 0
+
+    def files(self) -> list[str]:
+        out: list[str] = []
+        for d, _, fs in os.walk(os.path.join(self.state, "text")):
+            out += [os.path.join(d, f) for f in fs]
+        return sorted(out)
+
+    def entries(self) -> list[str]:
+        """The cache's files, a text's page map not counted beside it."""
+        return [e for e in self.files() if not e.endswith(".pages")]
+
+    def paired(self) -> bool:
+        """Has each cached text its page map, and each page map its text?"""
+        return ({e[:-len(".txt")] for e in self.files() if e.endswith(".txt")}
+                == {e[:-len(".pages")] for e in self.files() if e.endswith(".pages")})
+
+    def snapshot(self) -> list[tuple[str, int]]:
+        out: list[tuple[str, int]] = []
+        for d, ds, fs in os.walk(self.tree):
+            out += [(os.path.relpath(os.path.join(d, n), self.tree), os.lstat(os.path.join(d, n)).st_size)
+                    for n in ds + fs]
+        return sorted(out)
+
+
+# Loads this file as a module and calls main() with the check's roots and
+# site file: the seam the tests use instead of any environment knob.
+LOADER: Final = """\
+import sys, importlib.util, importlib.machinery
+ld = importlib.machinery.SourceFileLoader("my_grep", sys.argv[1])
+spec = importlib.util.spec_from_loader("my_grep", ld)
+assert spec is not None
+m = importlib.util.module_from_spec(spec)
+sys.modules["my_grep"] = m
+ld.exec_module(m)
+m._site_conf = sys.argv[4]
+sys.exit(m.main(sys.argv[5:], state_root=sys.argv[2], log_root=sys.argv[3]))
+"""
+
+
+def make_pdf(pages: Sequence[Sequence[str]]) -> bytes:
+    """A minimal PDF, one text line per string, that pdftotext reads."""
+    def esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    n = len(pages)
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(n))
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            f"<< /Type /Pages /Kids [{kids}] /Count {n} >>".encode(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for i, lines in enumerate(pages):
+        body = ("BT /F1 12 Tf 14 TL 72 720 Td " + " ".join(f"({esc(x)}) Tj T*" for x in lines)
+                + " ET").encode("latin-1")
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources "
+                    f"<< /Font << /F1 3 0 R >> >> /Contents {5 + 2 * i} 0 R >>".encode())
+        objs.append(b"<< /Length %d >>\nstream\n" % len(body) + body + b"\nendstream")
+    out = b"%PDF-1.4\n"
+    offs: list[int] = []
+    for k, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += b"%d 0 obj\n" % k + o + b"\nendobj\n"
+    x = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offs)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, x)
+    return out
+
+
+TXT_A: Final = b"alpha\nbeta\ngamma beta\n"
+TXT_B: Final = b"beta\n"
+PDF_X: Final = [["alpha one", "beta pdf"]]
+
+
+def t_transparent(t: T) -> None:
+    t.write("a.txt", TXT_A)
+    t.write("b.txt", TXT_B)
+    t.write("sub/c.txt", b"beta in sub\n")
+    t.write("v.txt", b"x --verbose y\nz --debug\n")
+    forms: list[tuple[list[str], bytes | None]] = [
+        (["beta", "a.txt"], None), (["-l", "beta", "a.txt", "b.txt"], None),
+        (["-il", "BETA", "a.txt", "b.txt"], None), (["-r", "beta", "."], None),
+        (["-RS", "beta", "."], None), (["-r", "beta"], None),
+        (["-l", "--max-count=1", "beta", "a.txt", "b.txt"], None),
+        (["-i", "--", "-A", "3", "a.txt"], None), (["-n", "beta", "a.txt", "b.txt"], None),
+        (["-c", "beta", "a.txt", "b.txt"], None), (["-A1", "alpha", "a.txt", "b.txt"], None),
+        (["--max=1", "beta", "a.txt"], None), (["beta", "a.txt", "-c"], None),
+        (["-2", "alpha", "a.txt"], None), (["beta", "nope", "a.txt"], None),
+        (["zzz", "a.txt"], None), (["beta"], b"x\nbeta\n"), (["beta", "-"], b"beta\n"),
+        (["-e", "alpha", "beta", "a.txt"], None), (["-q", "beta", "a.txt"], None),
+        (["beta", "nope.pdf"], None), (["beta", "a.txt", "nope.pdf"], None),
+        (["-r", "beta", "nope.pdf", "sub"], None), (["-0", "-l", "beta", "a.txt"], None),
+        (["-e", "--verbose", "v.txt"], None), (["-e", "--debug", "v.txt"], None),
+        (["--regexp", "--verbose", "v.txt"], None), (["-f", "--debug", "v.txt"], None),
+        (["--col=never", "beta", "a.txt"], None), (["beta", "a.txt", "a.txt"], None),
+        (["-e", "--cleanup", "v.txt"], None),
+    ]
+    for args, stdin in forms:
+        rc, out, _ = t.run(*args, stdin=stdin)
+        as_grep = ["--null" if a == "-0" else a for a in args]      # -0: ours
+        t.is_(f"my-grep {shlex.join(args)} = grep: same stdout and rc", (rc, out), t.grep(*as_grep, stdin=stdin))
+    rc, _, e = t.run("beta", "nope.pdf")
+    t.is_("a *.pdf that is not there: rc 2 and grep's own message, as for any missing file",
+          (rc, "nope.pdf: No such file or directory" in e), (2, True))
+
+
+def t_callers_pdf(t: T) -> None:
+    t.write("a.txt", TXT_A)
+    t.write("x y.pdf", make_pdf(PDF_X))
+    t.is_("-l: the text file, then the PDF", t.run("-l", "beta", "a.txt", "x y.pdf")[:2],
+          (0, "a.txt\nx y.pdf\n"))
+    t.is_("-il0: NUL after each name", t.run("-il0", "BETA", "a.txt", "x y.pdf")[:2],
+          (0, "a.txt\0x y.pdf\0"))
+    t.is_("-r: lines with names, ./ as grep gives them", t.run("-r", "beta", ".")[:2],
+          (0, "./a.txt:beta\n./a.txt:gamma beta\n./x y.pdf:beta pdf\n"))
+    t.is_("-RS: the same", t.run("-RS", "beta", ".")[:2],
+          (0, "./a.txt:beta\n./a.txt:gamma beta\n./x y.pdf:beta pdf\n"))
+    t.is_("-l --max-count=1", t.run("-l", "--max-count=1", "beta", "x y.pdf", "a.txt")[:2],
+          (0, "a.txt\nx y.pdf\n"))
+    t.is_("one PDF: the line, no name", t.run("beta", "x y.pdf")[:2], (0, "beta pdf\n"))
+    t.is_("one PDF, no match: rc 1", t.run("zzz", "x y.pdf")[:2], (1, ""))
+    t.is_("a PDF and a missing file: rc 2, the PDF's line", t.run("beta", "x y.pdf", "nope")[:2],
+          (2, "x y.pdf:beta pdf\n"))
+    t.is_("-c on a PDF", t.run("-c", "beta", "a.txt", "x y.pdf")[:2], (0, "a.txt:2\nx y.pdf:1\n"))
+    t.is_("-L on a PDF", t.run("-L", "gamma", "a.txt", "x y.pdf")[:2], (0, "x y.pdf\n"))
+    t.is_("-q on a PDF only", t.run("-q", "beta", "x y.pdf")[:2], (0, ""))
+    t.is_("-c --null: ':' before a count, as grep keeps it",
+          t.run("-c", "--null", "beta", "a.txt", "x y.pdf")[:2], (0, "a.txt:2\nx y.pdf:1\n"))
+    t.is_("context: '--' between the text file's group and the PDF's, as grep between two files",
+          t.run("-A1", "--null", "alpha", "x y.pdf", "a.txt")[:2],
+          (0, "a.txt\0alpha\na.txt\0beta\n--\nx y.pdf\0alpha one\nx y.pdf\0beta pdf\n"))
+    t.is_("...none when the last -A says 0, nor before a count",
+          (t.run("-A1", "-A0", "alpha", "a.txt", "x y.pdf")[:2], t.run("-c", "-A1", "alpha", "a.txt", "x y.pdf")[:2]),
+          ((0, "a.txt:alpha\nx y.pdf:alpha one\n"), (0, "a.txt:1\nx y.pdf:1\n")))
+    t.is_("...none when the text file has no match",
+          t.run("-B1", "pdf", "a.txt", "x y.pdf")[:2], (0, "x y.pdf-alpha one\nx y.pdf:beta pdf\n"))
+
+
+def t_two_names(t: T) -> None:
+    t.write("x.pdf", make_pdf(PDF_X))
+    os.symlink("x.pdf", os.path.join(t.tree, "link.pdf"))
+    t.is_("-l, a PDF and a link to it: both names, as grep for a text file",
+          t.run("-l", "beta", "x.pdf", "link.pdf")[:2], (0, "x.pdf\nlink.pdf\n"))
+    t.is_("-c: a count under each name", t.run("-c", "beta", "x.pdf", "link.pdf")[:2],
+          (0, "x.pdf:1\nlink.pdf:1\n"))
+    t.is_("the same name three times: its line three times, numbered",
+          t.run("-n", "beta", "x.pdf", "x.pdf", "x.pdf"), (0, "x.pdf:P1.L2:beta pdf\n" * 3, ""))
+    t.is_("...and still one cache entry", len(t.entries()), 1)
+    text = "alpha one\nbeta pdf\n\n"      # the PDF's text, without pdftotext's form feed
+    t.is_("-z: the text is one line ending with a NUL, as grep gives a text file's",
+          t.run("-zn", "beta", "x.pdf", "link.pdf"),
+          (0, f"x.pdf:P1.L1:{text}\0link.pdf:P1.L1:{text}\0", ""))
+    t.is_("-zc: a count ends with a newline, as grep's",
+          t.run("-zc", "beta", "x.pdf", "link.pdf")[:2], (0, "x.pdf:1\nlink.pdf:1\n"))
+    t.is_("-zo: a match ends with a newline, as grep's",
+          t.run("-zo", "beta", "x.pdf")[:2], (0, "beta\n"))
+
+
+def t_names(t: T) -> None:
+    names = ["sp ace.pdf", "100% z.pdf", "it's.pdf", "back\\slash.pdf", "-dash.pdf", "new\nline.pdf"]
+    for n in names:
+        t.write(n, make_pdf(PDF_X))
+    rc, out, e = t.run("-l0", "beta", "--", *names)
+    t.is_("every odd name found, exactly as given", (rc, sorted(out.split("\0")[:-1])), (0, sorted(names)))
+    t.is_("...and nothing on stderr", e, "")
+    rc, out, _ = t.run("beta", "100% z.pdf", "it's.pdf")
+    t.is_("% and ' in names: the lines with their names", (rc, out),
+          (0, "100% z.pdf:beta pdf\nit's.pdf:beta pdf\n"))
+
+
+def t_nothing_beside(t: T) -> None:
+    t.write("a.txt", TXT_A)
+    t.write("d/x.pdf", make_pdf(PDF_X))
+    t.write("d/y.PDF", make_pdf(PDF_X))
+    before = t.snapshot()
+    for args in (["-r", "beta", "."], ["-l", "beta", "d/x.pdf"], ["-rn", "pdf", "d"]):
+        t.run(*args)
+    t.is_("the tree holds exactly what it held before", t.snapshot(), before)
+    t.is_("...and the cache holds one text per PDF", len([e for e in t.entries() if e.endswith(".txt")]), 2)
+
+
+def t_cache(t: T) -> None:
+    t.wrap_pdftotext()
+    pdf = t.write("x.pdf", make_pdf(PDF_X))
+    t.run("beta", "x.pdf")
+    t.run("beta", "x.pdf")
+    t.is_("a second run extracts nothing", t.calls(), 1)
+    st = os.stat(pdf)
+    os.utime(pdf, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    t.is_("same size, new mtime: extracted again, the new text found",
+          (t.run("beta", "x.pdf")[:2], t.calls()), ((0, "beta pdf\n"), 2))
+    st = os.stat(pdf)
+    with open(pdf, "wb") as f:
+        f.write(make_pdf([["alpha one", "beta pdf", "delta"]]))
+    os.utime(pdf, ns=(st.st_atime_ns, st.st_mtime_ns))
+    t.is_("same mtime, new size: extracted again, the new text found",
+          (t.run("delta", "x.pdf")[:2], t.calls()), ((0, "delta\n"), 3))
+    t.is_("one entry left for the path: the older ones removed, text and page map",
+          (len(t.entries()), len(t.files()), t.paired()), (1, 2, True))
+    os.symlink("x.pdf", os.path.join(t.tree, "link.pdf"))
+    t.is_("a symlink to it: its own name shown, the same entry used",
+          (t.run("-l", "beta", "link.pdf")[:2], t.calls(), len(t.entries())), ((0, "link.pdf\n"), 3, 1))
+    os.remove(pages_path(t.entries()[0]))
+    t.is_("a text without its page map is no entry: extracted again",
+          (t.run("-n", "delta", "x.pdf")[:2], t.calls(), t.paired()), ((0, "P1.L3:delta\n"), 4, True))
+
+
+def t_mode(t: T) -> None:
+    parent = os.path.dirname(t.state)
+    for dmode, want_d, want_f in ((0o750, "0o750", "0o640"), (0o700, "0o700", "0o600")):
+        os.chmod(parent, dmode)
+        shutil.rmtree(t.state, ignore_errors=True)
+        t.write("x.pdf", make_pdf(PDF_X))
+        t.run("beta", "x.pdf")
+        e = t.entries()[0]
+        t.is_(f"the per-user directory at {want_d}: the entry {want_f}, the cache directories {want_d}",
+              (oct(os.stat(e).st_mode & 0o777), oct(os.stat(os.path.dirname(e)).st_mode & 0o777),
+               oct(os.stat(text_dir(t.state)).st_mode & 0o777)), (want_f, want_d, want_d))
+
+
+def t_pages(t: T) -> None:
+    t.write("x.pdf", make_pdf([["alpha one", "beta pdf"], ["page two first", "needle here", "last"]]))
+    t.write("y.txt", b"1\n2\n3\n4\nneedle in text\n")
+    t.is_("-n: P<page>.L<line> for a PDF, grep's number for a text file",
+          t.run("-n", "needle", "x.pdf", "y.txt")[:2], (0, "y.txt:5:needle in text\nx.pdf:P2.L2:needle here\n"))
+    t.is_("-n with context: '-' kept for the context line",
+          t.run("-n", "-B1", "needle", "x.pdf")[:2], (0, "P2.L1-page two first\nP2.L2:needle here\n"))
+    t.is_("a page's first line is a line like any other: -x and ^ find it",
+          (t.run("-x", "page two first", "x.pdf")[:2], t.run("^page", "x.pdf")[:2]),
+          ((0, "page two first\n"), (0, "page two first\n")))
+    t.is_("-b, -nb: the offset in the text, no form feed in the line",
+          (t.run("-b", "page", "x.pdf")[:2], t.run("-nb", "page", "x.pdf")[:2]),
+          ((0, "20:page two first\n"), (0, "P2.L1:20:page two first\n")))
+    # pdftotext ends each page's text with an empty line: P1.L3, P2.L4
+    t.is_("every line: the last page is the PDF's last, each line counted once",
+          (t.run("-n", "", "x.pdf")[:2], t.run("-c", "", "x.pdf")[:2]),
+          ((0, "P1.L1:alpha one\nP1.L2:beta pdf\nP1.L3:\nP2.L1:page two first\nP2.L2:needle here\nP2.L3:last\nP2.L4:\n"),
+           (0, "7\n")))
+
+
+def t_crash(t: T) -> None:
+    pid = os.path.join(t.root, "pdftotext.pid")
+    t.wrap_pdftotext(f'echo $$ > {shlex.quote(pid)}\nprintf partial > "$2"\nexec sleep 30\n')
+    t.write("x.pdf", make_pdf(PDF_X))
+    p = t.proc(["beta", "x.pdf"])
+    for _ in range(100):
+        if os.path.exists(pid):
+            break
+        time.sleep(0.05)
+    time.sleep(0.2)
+    p.kill()
+    p.communicate()
+    with open(pid) as f:
+        os.kill(int(f.read()), signal.SIGKILL)
+    t.is_("killed mid-write: a temp file, no entry",
+          [os.path.basename(e)[:5] for e in t.entries()], [".tmp."])
+    os.remove(os.path.join(t.root, "bin", "pdftotext"))
+    t.is_("the next run extracts and matches", t.run("beta", "x.pdf")[:2], (0, "beta pdf\n"))
+    t.is_("...one entry beside the old temp file", len(t.entries()), 2)
+
+
+def t_interrupt(t: T) -> None:
+    pid = os.path.join(t.root, "pdftotext.pid")
+    t.wrap_pdftotext(f'echo $$ > {shlex.quote(pid)}\nprintf partial > "$2"\nexec sleep 30\n')
+    t.write("x.pdf", make_pdf(PDF_X))
+    p = t.proc(["beta", "x.pdf"])
+    for _ in range(100):
+        if os.path.exists(pid):
+            break
+        time.sleep(0.05)
+    time.sleep(0.2)
+    p.send_signal(signal.SIGINT)
+    _, e = p.communicate()
+    text = e.decode()
+    t.is_("Ctrl-C: rc 130, one line, no traceback",
+          (p.returncode, len(text.splitlines()), "Traceback" in text), (130, 1, False))
+    t.has("...saying where it stopped", text, "while extracting the PDFs' text")
+    t.is_("...and no temp file, no entry left", t.entries(), [])
+
+
+def t_failure(t: T) -> None:
+    t.wrap_pdftotext()
+    t.write("bad.pdf", b"this is not a PDF\n")
+    t.write("good.pdf", make_pdf(PDF_X))
+    rc, out, e = t.run("beta", "bad.pdf", "good.pdf")
+    t.is_("a PDF without text: rc 2, the other results printed", (rc, out), (2, "good.pdf:beta pdf\n"))
+    t.is_("...one stderr line naming it", (len(e.splitlines()), "bad.pdf: no text (pdftotext rc" in e), (1, True))
+    t.is_("the second run asks pdftotext nothing (the marker)",
+          (t.run("beta", "bad.pdf", "good.pdf")[0], t.calls()), (2, 2))
+    t.is_("-s: no message, still rc 2", t.run("-s", "beta", "bad.pdf")[:3], (2, "", ""))
+    t.is_("-q: a match in another PDF is rc 0, as grep -q beside a file it cannot read",
+          t.run("-q", "beta", "bad.pdf", "good.pdf")[:2], (0, ""))
+    t.is_("-q without a match: still rc 2", t.run("-q", "zzz", "bad.pdf", "good.pdf")[:2], (2, ""))
+
+
+def t_cleanup(t: T) -> None:
+    rc, out, _ = t.run("--cleanup", "90d")
+    t.is_("before any PDF search: no cache yet, said so, none made",
+          (rc, out.startswith("nothing to remove: no cache yet ("), os.path.exists(text_dir(t.state))),
+          (0, True, False))
+    t.write("x.pdf", make_pdf(PDF_X))
+    t.write("y.pdf", make_pdf(PDF_X))
+    t.run("beta", "x.pdf", "y.pdf")
+    old, fresh = t.entries()
+    past = time.time() - 100 * 86400
+    os.utime(old, (past, past))
+    shard = os.path.dirname(old)
+    for name, age in ((".tmp.1.a", 7200), (".tmp.2.b", 60)):
+        path = os.path.join(shard, name)
+        open(path, "w").close()
+        os.utime(path, (time.time() - age, time.time() - age))
+    before = t.entries()
+    rc, out, _ = t.run("--cleanup", "90d")
+    t.is_("without go: one summary line, nothing removed", (rc, out.startswith("would remove 1 cached text(s)"),
+          "1 temp file(s) older than an hour" in out, t.entries()), (0, True, True, before))
+    t.is_("...a count, no path; --verbose lists the paths",
+          (old in out, old in "".join(t.run("--verbose", "--cleanup", "90d")[1:])), (False, True))
+    rc, out, _ = t.run("--cleanup", "90d", "go")
+    t.is_("with go: the old entry and the old temp file gone, the fresh ones stay",
+          (rc, out.startswith("removed 1 cached text(s)"), t.entries(), t.paired()),
+          (0, True, sorted([fresh, os.path.join(shard, ".tmp.2.b")]), True))
+    t.is_("a second go removes nothing", t.run("--cleanup", "90d", "go")[1].startswith("nothing to remove"), True)
+    t.write("bad.pdf", b"this is not a PDF\n")
+    t.run("beta", "bad.pdf")
+    mark = [e for e in t.entries() if e.endswith(".failed")][0]
+    os.utime(mark, (past, past))
+    t.is_("the marker of an unreadable PDF is counted as a marker, not as a cached text",
+          t.run("--cleanup", "90d")[1].startswith("would remove 0 cached text(s) (0.0 MB) and 1 marker(s)"), True)
+    rc, _, e = t.run("--cleanup", "90")
+    t.is_("an age without a unit: an ERROR asking for one", (rc, "a number and a unit" in e), (2, True))
+
+
+def t_face(t: T) -> None:
+    t.write("a.txt", TXT_A)
+    t.write("x.pdf", make_pdf(PDF_X))
+    rc, out, _ = t.run("--help")
+    t.is_("--help: the usage line first", (rc, out.splitlines()[0].startswith(f"usage: {NAME} [")), (0, True))
+    t.is_("--help after other words: the same text", t.run("-i", "--help", "beta", "a.txt")[:2], (0, out))
+    d = t.run("beta", "a.txt", "x.pdf")
+    v = t.run("--verbose", "beta", "a.txt", "x.pdf")
+    t.is_("--verbose: the same stdout and rc", v[:2], d[:2])
+    t.is_("--verbose after other words: the same", t.run("beta", "a.txt", "--verbose", "x.pdf"), v)
+    t.is_("--ver is still grep's --version, not an ambiguous --verbose", t.run("--ver")[:2], t.run("-V")[:2])
+    t.is_("...plus the commands and the PDF count on stderr",
+          (d[2], " >>> " in v[2], "1 PDF(s): 1 cached, 0 extracted" in v[2]), ("", True, True))
+    for cmd in ("--cleanup", "--run-tests"):
+        rc, _, e = t.run("-i", cmd, "90d")
+        t.is_(f"{cmd} after an option: an ERROR saying it stands first",
+              (rc, f"'{cmd}' is a command of its own" in e), (2, True))
+    rc, _, e = t.run("-k", "beta", "a.txt")
+    t.is_("an unknown option: an ERROR naming it", (rc, "unknown option '-k'" in e), (2, True))
+    rc, out, _ = t.run("-V")
+    lines = out.splitlines()
+    t.is_("-V: my-grep's line, then grep's own", (rc, lines[0].startswith(f"{NAME} {VERSION} (build "),
+          lines[1:] == t.grep("-V")[1].splitlines()), (0, True, True))
+    shutil.copy(os.path.realpath(__file__), os.path.join(t.root, "copy"))
+    p = subprocess.run([sys.executable, "-I", "-S", "-B", os.path.join(t.root, "copy"), "--version"],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    t.is_("a copy prints the same --version", p.stdout.splitlines()[:1], lines[:1])
+
+
+def t_line_buffered(t: T) -> None:
+    # a grep in front of the real one: for the search of the PDF's text it
+    # prints one line, then holds the next (3 s at most) until the check has
+    # read the first
+    rel, saw = os.path.join(t.root, "release"), os.path.join(t.root, "saw")
+    path = os.path.join(t.root, "bin", "grep")
+    with open(path, "w") as f:
+        f.write("#!/bin/dash\n"
+                f'case " $* " in *" -l --null "*) exec {shlex.quote(_grep_name())} "$@" ;; esac\n'
+                'for a; do last=$a; done\n'
+                'printf "%s:one\\n" "$last"\n'
+                'i=0\n'
+                f'until [ -e {shlex.quote(rel)} ] || [ "$i" -ge 30 ]; do sleep 0.1; i=$((i + 1)); done\n'
+                f'if [ -e {shlex.quote(rel)} ]; then echo released; else echo timeout; fi > {shlex.quote(saw)}\n'
+                'printf "%s:two\\n" "$last"\n')
+    os.chmod(path, 0o755)
+    t.write("x.pdf", make_pdf(PDF_X))
+    p = t.proc(["--line-buffered", "beta", "x.pdf"])
+    assert p.stdout is not None
+    first = p.stdout.readline()
+    open(rel, "w").close()
+    rest, _ = p.communicate()
+    with open(saw) as f:
+        t.is_("--line-buffered into a pipe: a PDF line is out before grep prints the next",
+              (first, f.read().strip(), rest), (b"one\n", "released", b"two\n"))
+
+
+def t_unexpected(t: T) -> None:
+    pdf = t.write("x.pdf", make_pdf(PDF_X))
+    h = hashlib.sha256(os.fsencode(os.path.realpath(pdf))).hexdigest()
+    os.makedirs(os.path.join(t.state, "text"))
+    with open(os.path.join(t.state, "text", h[:2]), "w"):
+        pass                             # the PDF's cache subdirectory is a file
+    rc, _, e = t.run("beta", "x.pdf")
+    t.is_("an unexpected error: rc 70, one line, no traceback",
+          (rc, len(e.strip().splitlines()), "Traceback" in e), (70, 1, False))
+    t.is_("...the trace in its file", os.path.exists(os.path.join(t.root, "log", f"{NAME}.trace")), True)
+
+
+def t_no_state_tree(t: T) -> None:
+    t.write("x.pdf", make_pdf(PDF_X))
+    t.write("a.txt", TXT_A)
+    os.rmdir(os.path.dirname(t.state))
+    rc, _, e = t.run("beta", "x.pdf")
+    made = shlex.join(["install", "-d", "-m", "700", "-o", _user(), os.path.dirname(t.state)])
+    t.is_("no per-user state tree: an ERROR giving the command that makes it, as root",
+          (rc, f"as root: {made}" in e), (2, True))
+    t.is_("...while a search without PDFs needs no state", t.run("beta", "a.txt")[:2], (0, "beta\ngamma beta\n"))
+
+
+def t_site_conf_gives_the_bases(t: T) -> None:
+    global _site_conf
+    user = _user()
+    data, logs = os.path.join(t.root, "data"), os.path.join(t.root, "logs")
+    os.makedirs(os.path.join(data, user))
+    os.makedirs(os.path.join(logs, user))
+    with open(t.site, "w") as f:
+        f.write(f'# the site\nDATA_BASE_DIR="{data}"\nLOG_BASE_DIR=\'{logs}\'\nCONFIG_SEARCH_DIR="/x"\n')
+    pdf = t.write("x.pdf", make_pdf(PDF_X))
+    t.write("a.txt", TXT_A)
+    real_user = os.environ.get("USER")
+    os.environ["USER"] = "someone-else"  # <user> is the user it runs as, not $USER
+    try:
+        rc, out, e = t.run("beta", "x.pdf", roots=False)
+    finally:
+        if real_user is None:
+            del os.environ["USER"]
+        else:
+            os.environ["USER"] = real_user
+    cache = os.path.join(data, user, NAME, "text")
+    t.is_("the cache is <DATA_BASE_DIR>/<user>/my-grep", (rc, out, e, os.path.isdir(cache)),
+          (0, "beta pdf\n", "", True))
+    h = hashlib.sha256(os.fsencode(os.path.realpath(pdf))).hexdigest()
+    shutil.rmtree(os.path.join(cache, h[:2]))
+    with open(os.path.join(cache, h[:2]), "w"):
+        pass                             # an unexpected error, to see where the trace goes
+    rc, _, e = t.run("beta", "x.pdf", roots=False)
+    t.is_("...the trace in <LOG_BASE_DIR>/<user>",
+          (rc, os.path.exists(os.path.join(logs, user, f"{NAME}.trace"))), (70, True))
+
+    real, before = _site_conf, os.environ.get("DATA_BASE_DIR")
+    os.environ["DATA_BASE_DIR"] = data
+    try:
+        _site_conf = os.path.join(t.root, "none")
+        t.is_("no site file: the neutral bases, never the environment's", read_site(), Site())
+    finally:
+        _site_conf = real
+        if before is None:
+            del os.environ["DATA_BASE_DIR"]
+        else:
+            os.environ["DATA_BASE_DIR"] = before
+
+    with open(t.site, "w") as f:
+        f.write(f'DATA_BASE_DIR="$HOME{data}"\n')
+    rc, _, e = t.run("beta", "x.pdf", roots=False)
+    t.is_("a $ in the site file: an ERROR, nothing expanded", (rc, "ERROR 00009" in e), (2, True))
+
+    os.unlink(t.site)
+    os.mkdir(t.site)                     # there but unreadable -- for root too
+    rc, _, e = t.run("beta", "x.pdf", roots=False)
+    t.is_("an unreadable site file: an ERROR naming it", (rc, "ERROR 00008" in e and t.site in e), (2, True))
+    t.is_("...while --help still works", t.run("--help", roots=False)[0], 0)
+    t.is_("...and -V", t.run("-V", roots=False)[0], 0)
+    t.is_("...and a search without PDFs", t.run("beta", "a.txt", roots=False)[:2], (0, "beta\ngamma beta\n"))
+
+
+def t_site_conf_cannot_tell(t: T) -> None:
+    global _site_conf
+    real = _site_conf
+
+    def answer() -> tuple[str, str]:
+        try:
+            return "site", repr(read_site())
+        except MyGrepError as e:
+            return "ERROR", e.code
+
+    shut = os.path.join(t.root, "shut")
+    os.mkdir(shut)
+    with open(os.path.join(shut, "site.conf"), "w") as f:
+        f.write('DATA_BASE_DIR="/srv/data"\n')
+    os.chmod(shut, 0o000)
+    dangling = os.path.join(t.root, "dangling.conf")
+    os.symlink(os.path.join(t.root, "nowhere"), dangling)
+    try:
+        _site_conf = os.path.join(shut, "site.conf")
+        t.is_("site file behind a folder it cannot search: an ERROR, never the neutral bases",
+              answer(), ("ERROR", "00008"))
+        _site_conf = dangling
+        t.is_("site file a link to nothing: an ERROR, never the neutral bases",
+              answer(), ("ERROR", "00008"))
+        _site_conf = os.path.join(t.root, "absent", "site.conf")
+        t.is_("site file plainly not there: the neutral bases", answer(), ("site", repr(Site())))
+    finally:
+        _site_conf = real
+        os.chmod(shut, 0o700)
+
+
+TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
+    ("transparent: without PDFs, the same as grep", t_transparent),
+    ("the callers' forms on PDFs", t_callers_pdf),
+    ("odd PDF names: space % ' \\ - newline", t_names),
+    ("one PDF under two names, and -z", t_two_names),
+    ("nothing is written beside a PDF", t_nothing_beside),
+    ("cache: hit, new mtime, new size, symlink", t_cache),
+    ("cache mode: the per-user tree's", t_mode),
+    ("-n on a PDF: P<page>.L<line>", t_pages),
+    ("crash-safe: killed mid-write", t_crash),
+    ("Ctrl-C: rc 130, one line", t_interrupt),
+    ("a PDF without text", t_failure),
+    ("--cleanup <age> [go]", t_cleanup),
+    ("--help, --verbose, unknown option, -V", t_face),
+    ("--line-buffered: a PDF line at once, into a pipe too", t_line_buffered),
+    ("an unexpected error: rc 70, the trace in a file", t_unexpected),
+    ("no per-user state tree", t_no_state_tree),
+    ("site.conf gives the bases", t_site_conf_gives_the_bases),
+    ("site.conf there but unreadable: behind a shut folder, a link to nothing", t_site_conf_cannot_tell),
+)
+
+
+def run_tests(filt: str) -> int:
+    """TAP: the plan first, then `ok K - title` / `not ok K - title`."""
+    sel = [(title, fn) for title, fn in TESTS if filt in title]
+    if not sel:
+        err("00015", f"--run-tests: no test title contains '{filt}'")
+    sys.stdout.write(f"1..{len(sel)}\n")
+    top = os.path.realpath(tempfile.mkdtemp(prefix=f"{NAME}-tests."))
+    t = T(top)
+    try:
+        for k, (title, fn) in enumerate(sel, 1):
+            sys.stdout.write(f"== {title}\n")
+            bad = t.failed
+            t.root = os.path.join(top, str(k))
+            t.setup()
+            try:
+                fn(t)
+            except Exception as e:       # a crashing check is a failure, not the end
+                t.bad(f"the check crashed: {type(e).__name__}: {e}")
+            sys.stdout.write(f"{'ok' if t.failed == bad else 'not ok'} {k} - {title}\n")
+            sys.stdout.flush()
+    finally:
+        shutil.rmtree(top, ignore_errors=True)
+    v = sys.version_info
+    sys.stdout.write(f" >>> self-test (python {v.major}.{v.minor}.{v.micro}): "
+                     f"{t.passed} passed, {t.failed} failed\n")
+    return 0 if t.failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
