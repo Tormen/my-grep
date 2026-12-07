@@ -707,8 +707,8 @@ TMP_STALE_S: Final = 3600    # no run is still writing a temp file after an hour
 def cleanup(args: list[str], root: str) -> int:
     """`--cleanup <age> [go]`: count (or, with go, remove) the cache entries
     unused for longer than <age> -- the cached texts, and the markers of
-    PDFs pdftotext could not read -- and the temp files a killed run left;
-    --verbose lists them."""
+    PDFs pdftotext could not read -- and what a killed run left: its temp
+    files, and a page map whose text never arrived; --verbose lists them."""
     if not args or len(args) > 2 or (len(args) == 2 and args[1] != "go"):
         err("00012", f"usage: {NAME} --cleanup <age> [go]   (age: 90d, 12w, 6m, 1y)")
     m = re.fullmatch(r"(\d+)([dwmy])", args[0])
@@ -723,7 +723,8 @@ def cleanup(args: list[str], root: str) -> int:
     old: list[tuple[str, int]] = []
     marks: list[str] = []
     tmps: list[str] = []
-    maps: list[str] = []         # page maps: of an old text, or without one
+    maps: list[str] = []         # the page maps of the old texts: they go with them
+    orphans: list[str] = []      # page maps without a text: a run killed between the two
     tdir = text_dir(root)
     if not os.path.isdir(tdir):
         sys.stdout.write(f"nothing to remove: no cache yet ({tdir} does not exist)\n")
@@ -742,22 +743,22 @@ def cleanup(args: list[str], root: str) -> int:
                 marks.append(path)
             elif name.endswith(".pages"):
                 if not os.path.exists(path[:-len(".pages")] + ".txt"):
-                    maps.append(path)
+                    orphans.append(path)
             else:
                 old.append((path, st.st_size))
                 if os.path.exists(pages_path(path)):
                     maps.append(pages_path(path))
-    gone = [p for p, _ in old] + maps + marks + tmps
+    gone = [p for p, _ in old] + maps + marks + orphans + tmps
     for path in gone:
         if VRB[0]:
             sys.stdout.write(f"   > {path}\n")
     mb = sum(n for _, n in old) / 1e6
     what = (f"{len(old)} cached text(s) ({mb:.1f} MB) and {len(marks)} marker(s) of an "
-            f"unreadable PDF unused for {age}+, {len(tmps)} temp file(s) older than an "
-            f"hour, in {tdir}")
+            f"unreadable PDF unused for {age}+, {len(orphans)} page map(s) without a text "
+            f"older than that, {len(tmps)} temp file(s) older than an hour, in {tdir}")
     if not gone:
         sys.stdout.write(f"nothing to remove: 0 cached texts and 0 markers unused for {age}+, "
-                         f"0 temp files, in {tdir}\n")
+                         f"0 page maps without a text, 0 temp files, in {tdir}\n")
         return 0
     if not go:
         sys.stdout.write(f"would remove {what} -- add 'go' to remove them\n")
@@ -795,7 +796,9 @@ With no FILE (and no -r), grep reads stdin, untouched.
 
 PDF results come after the other files' results. With -n, a PDF line is
 numbered P<page>.L<line on that page>: x.pdf:P3.L12:text. -b counts the
-bytes of the extracted text, and to -z that text is one line.
+bytes of the extracted text, and to -z that text is one line. pdftotext
+ends each page's text with an empty line: -c '' and -v count it, and '^$'
+matches it as the page's last line.
 
 {NAME}'s own options (-D is grep's --devices, never --debug); --cleanup
 and --run-tests are commands, the first word after --verbose or --debug:
@@ -809,8 +812,9 @@ and --run-tests are commands, the first word after --verbose or --debug:
   -V, --version        {NAME}'s version and build id, then grep's own
   --cleanup <AGE>      say how many cache entries (texts, and markers of
                        unreadable PDFs) were unused for longer than AGE
-                       (90d, 12w, 6m = 180 days, 1y) and how many temp
-                       files are older than an hour; --verbose lists them;
+                       (90d, 12w, 6m = 180 days, 1y) and what a killed run
+                       left: page maps without a text older than AGE, temp
+                       files older than an hour; --verbose lists them;
                        changes nothing
   --cleanup <AGE> go   remove exactly those
   --run-tests [FILTER] run the built-in tests (those whose title contains
@@ -1328,6 +1332,19 @@ def t_cleanup(t: T) -> None:
     os.utime(mark, (past, past))
     t.is_("the marker of an unreadable PDF is counted as a marker, not as a cached text",
           t.run("--cleanup", "90d")[1].startswith("would remove 0 cached text(s) (0.0 MB) and 1 marker(s)"), True)
+    t.run("--cleanup", "90d", "go")
+    # a run killed between the page map's rename and the text's leaves the map alone
+    orphan = os.path.join(shard, "0" * 40 + ".pages")
+    open(orphan, "w").close()
+    os.utime(orphan, (past, past))
+    rc, out, _ = t.run("--cleanup", "90d")
+    t.is_("a 100-day-old page map without its text is counted, not hidden in 'would remove 0 ...'",
+          (rc, "0 marker(s)" in out, "1 page map(s) without a text" in out, os.path.exists(orphan)),
+          (0, True, True, True))
+    rc, out, _ = t.run("--cleanup", "90d", "go")
+    t.is_("...and go says the one it removed",
+          (rc, out.startswith("removed 0 cached text(s)"), "1 page map(s) without a text" in out,
+           os.path.exists(orphan)), (0, True, True, False))
     rc, _, e = t.run("--cleanup", "90")
     t.is_("an age without a unit: an ERROR asking for one", (rc, "a number and a unit" in e), (2, True))
 

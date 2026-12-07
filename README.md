@@ -31,7 +31,9 @@ PDFs.
   `P<page>.L<line on that page>`. `-b` counts the bytes of the extracted
   text, not of the PDF. The form feed pdftotext ends a page with is not
   part of that text: to `^`, `$`, `-x` and `-b` a page's first line is a
-  line like any other. To `-z` the text is one line.
+  line like any other. pdftotext ends each page's text with an empty line,
+  which is part of it: `-c ''` and `-v` count it, and `^$` matches it as
+  the page's last line. To `-z` the text is one line.
 - **The cache.** The text comes from pdftotext and is kept in
   `<DATA_BASE_DIR>/<user>/my-grep/text/`: one entry (the text and its page
   map) per PDF real path, mtime and size, in the mode of the state
@@ -43,8 +45,9 @@ PDFs.
     stops it from being retried until it changes.
   - Nothing expires by itself: `my-grep --cleanup 90d` says how many cached
     texts and markers have not been used for 90 days (units d, w, m = 30
-    days, y) and how many temp files a killed run left; with `--verbose` it
-    lists them. `my-grep --cleanup 90d go` removes exactly those.
+    days, y) and what a killed run left: page maps without a text that are
+    as old, and temp files older than an hour; with `--verbose` it lists
+    them. `my-grep --cleanup 90d go` removes exactly those.
     `--cleanup` is a command: the first word, after `--verbose` or
     `--debug` only.
 - **Own options.**
