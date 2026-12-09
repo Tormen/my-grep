@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import IO, Callable, Final, Iterator, Literal, NoReturn, Sequence
 
 NAME: Final = "my-grep"
-VERSION: Final = "2.1"
+VERSION: Final = "2.2"
 
 
 # ---------------------------------------------------------------------------
