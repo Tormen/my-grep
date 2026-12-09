@@ -1001,6 +1001,24 @@ class T:
         os.chmod(path, 0o755)
         return count
 
+    def stall_pdftotext(self) -> str:
+        """A pdftotext that writes partial text, then hangs. The file it
+        returns holds its pid, written after the partial text and renamed
+        into place: once it exists, the partial text is there too."""
+        pid = os.path.join(self.root, "pdftotext.pid")
+        q = shlex.quote(pid)
+        self.wrap_pdftotext(f'printf partial > "$2"\necho $$ > {q}.tmp\nmv {q}.tmp {q}\nexec sleep 60\n')
+        return pid
+
+    def wait_for(self, path: str, bound: float = 60.0) -> None:
+        """Until `path` exists: a loaded machine (a dozen suites at once) may
+        take seconds to start the tool. Past `bound`, the check fails saying so."""
+        end = time.monotonic() + bound
+        while not os.path.exists(path):
+            if time.monotonic() > end:
+                raise TimeoutError(f"{path} not there after {bound:.0f}s")
+            time.sleep(0.05)
+
     def calls(self) -> int:
         try:
             with open(os.path.join(self.root, "pdftotext.calls")) as f:
@@ -1245,15 +1263,10 @@ def t_pages(t: T) -> None:
 
 
 def t_crash(t: T) -> None:
-    pid = os.path.join(t.root, "pdftotext.pid")
-    t.wrap_pdftotext(f'echo $$ > {shlex.quote(pid)}\nprintf partial > "$2"\nexec sleep 30\n')
+    pid = t.stall_pdftotext()
     t.write("x.pdf", make_pdf(PDF_X))
     p = t.proc(["beta", "x.pdf"])
-    for _ in range(100):
-        if os.path.exists(pid):
-            break
-        time.sleep(0.05)
-    time.sleep(0.2)
+    t.wait_for(pid)
     p.kill()
     p.communicate()
     with open(pid) as f:
@@ -1266,15 +1279,10 @@ def t_crash(t: T) -> None:
 
 
 def t_interrupt(t: T) -> None:
-    pid = os.path.join(t.root, "pdftotext.pid")
-    t.wrap_pdftotext(f'echo $$ > {shlex.quote(pid)}\nprintf partial > "$2"\nexec sleep 30\n')
+    pid = t.stall_pdftotext()
     t.write("x.pdf", make_pdf(PDF_X))
     p = t.proc(["beta", "x.pdf"])
-    for _ in range(100):
-        if os.path.exists(pid):
-            break
-        time.sleep(0.05)
-    time.sleep(0.2)
+    t.wait_for(pid)
     p.send_signal(signal.SIGINT)
     _, e = p.communicate()
     text = e.decode()
