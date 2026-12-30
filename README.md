@@ -77,7 +77,9 @@ the files in a zip.
     (`-D` stays grep's `--devices`.)
   - `-0`: `--null`, as in `xargs -0`. grep's own `-0`, a context of 0
     lines, is `-C 0` here.
-  - `-V` / `--version`: my-grep's version and build id, then grep's.
+  - `-V` / `--version`: my-grep's version, build id and the way it reads
+    documents, then grep's. While that line stays the same, a document
+    unchanged has the same text: my-docs keeps the texts by it.
   - `--help`: my-grep's usage, not grep's. An option that is refused is
     refused first.
 - **The site.** `DATA_BASE_DIR` (the cache) and `LOG_BASE_DIR` (the

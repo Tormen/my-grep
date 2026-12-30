@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     import zipfile
 
 NAME: Final = "my-grep"
-VERSION: Final = "3.0"
+VERSION: Final = "3.1"
 
 
 # ---------------------------------------------------------------------------
@@ -1281,7 +1281,8 @@ the page's last line.
   -0                   --null, a NUL after each file name (as xargs -0) --
                        the one option that is not grep's: its -0, a context
                        of 0 lines, is -C 0 here
-  -V, --version        {NAME}'s version and build id, then grep's own
+  -V, --version        {NAME}'s version, build id and the way it reads documents
+                       (another pdftotext: another way), then grep's own
   --texts              the texts for another program: the paths on stdin, each
                        ended by a NUL; for each, in this order,
                        <path> NUL <state> NUL <bytes> NUL <text>. State: read
@@ -1387,7 +1388,7 @@ def _main(args: list[str], root: Callable[[], str]) -> int:
         sys.stdout.write(USAGE)
         return 0
     if s.has("V"):
-        sys.stdout.write(f"{NAME} {VERSION} (build {build_id()})\n")
+        sys.stdout.write(f"{NAME} {VERSION} (build {build_id()}, reads documents the way {way_of('.pdf')})\n")
         sys.stdout.flush()
         return run([need("grep", "it answers -V"), "-V"]).returncode
     PHASE[0] = "running grep"
@@ -2043,6 +2044,15 @@ def t_face(t: T) -> None:
     lines = out.splitlines()
     t.is_("-V: my-grep's line, then grep's own", (rc, lines[0].startswith(f"{NAME} {VERSION} (build "),
           lines[1:] == t.grep("-V")[1].splitlines()), (0, True, True))
+    way = way_of(".pdf")
+    t.is_("...with the way it reads documents, a kept PDF's own", lines[0].endswith(f", reads documents the way {way})"), True)
+    _ways.clear()
+    was, globals()["READER_WAY"] = READER_WAY, "another"
+    try:
+        t.is_("...another once it reads another way", way_of(".pdf") == way, False)
+    finally:
+        globals()["READER_WAY"] = was
+        _ways.clear()
     shutil.copy(os.path.realpath(__file__), os.path.join(t.root, "copy"))
     p = subprocess.run([sys.executable, "-I", "-S", "-B", os.path.join(t.root, "copy"), "--version"],
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
