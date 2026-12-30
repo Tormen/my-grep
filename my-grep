@@ -1,12 +1,13 @@
 #!/usr/bin/env -S python3 -I -S
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""my-grep -- grep, transparently, that also searches the text of PDFs.
+"""my-grep -- grep, transparently, that also searches the words of PDFs, of
+Word, Excel, PowerPoint and LibreOffice files, and of the files in a zip.
 
 Every option of BSD grep (the grep on PATH on macOS) means what it means to
-grep. A PDF among the files grep would search -- a file named *.pdf, in any
-case -- is searched in its text instead: pdftotext's output,
-cached per user under <DATA_BASE_DIR>/<user>/my-grep/text/ and keyed by the
-PDF's real path, mtime and size. Nothing is ever written beside a PDF.
+grep. A document among the files grep would search (kind_of: by its ending,
+in any case) is searched in its text instead (read_parts), kept per user under
+<DATA_BASE_DIR>/<user>/my-grep/text/ and keyed by the document's real path,
+mtime and size. Nothing is ever written beside a document.
 DATA_BASE_DIR and LOG_BASE_DIR come from the site file (read_site; /var/db
 and /var/log without it).
 -I keeps PYTHONPATH and the user's site out, -S skips site: the stdlib is
@@ -24,12 +25,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
-from typing import IO, Callable, Final, Iterator, Literal, NoReturn, Sequence
+from typing import IO, TYPE_CHECKING, Callable, Final, Iterable, Iterator, Literal, NoReturn, Sequence
+
+if TYPE_CHECKING:
+    import zipfile
 
 NAME: Final = "my-grep"
-VERSION: Final = "2.2"
+VERSION: Final = "3.0"
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +195,7 @@ NOT_AN_OPTION: Final = (f"not an option of BSD grep 2.6 (macOS's, the one {NAME}
 
 
 # my-grep's commands: the first word that is not --verbose or --debug.
-COMMANDS: Final = ("run-tests", "cleanup")
+COMMANDS: Final = ("run-tests", "cleanup", "texts")
 
 
 def _long(name: str) -> Opt:
@@ -327,6 +332,335 @@ def run(cmd: list[str], inp: int | None = None, out: int | None = None,
 
 
 # ---------------------------------------------------------------------------
+# the reader: a document's words, part by part
+
+# Every ending my-grep knows, each in ONE of these lists (kind_of).
+TEXTUTIL_KINDS: Final = (".docx", ".doc", ".rtf", ".wbk", ".odt", ".dot", ".dotx", ".ott")
+XML_KINDS: Final = (".xlsx", ".pptx", ".ods", ".odp", ".odg")     # a zip of XML files, read here
+SPOTLIGHT_KINDS: Final = (".xls", ".ppt")
+DOCUMENT_KINDS: Final = (".pdf", *TEXTUTIL_KINDS, *XML_KINDS, *SPOTLIGHT_KINDS, ".zip")
+TEXT_KINDS: Final = (".txt", ".csv", ".tsv", ".eml", ".ics", ".md", ".html", ".htm", ".xml", ".json")   # their own text
+
+READER_WAY: Final = "1"               # raised when read_parts reads better: every kept text is then read once more
+MEMBER_MOST: Final = 50_000_000       # bytes of one file in a zip, one sheet, one slide: a zip can claim any size
+ZIP_MOST: Final = 1_000_000_000       # bytes of one zip's files unpacked in all
+READ_BOUND_S: Final = 300             # a program still reading one document after that is stopped
+READERS: Final = 8                    # documents read at a time
+
+
+@dataclass(frozen=True)
+class Part:
+    """A page, sheet or slide. `name` is the file it is in, for a file in a zip; else ""."""
+    name: str
+    text: bytes
+
+
+@dataclass(frozen=True)
+class Parts:
+    """A document's words, or `why` it has none. `lasting`: that is the
+    file's own fault, true until it changes -- not a missing program's."""
+    parts: tuple[Part, ...]
+    why: str = ""
+    lasting: bool = True
+
+
+def kind_of(path: str) -> str:
+    """The ending PATH is read by, in lower case; "" for one my-grep does not
+    know, and for the note Office lays beside an open document (~$x.xlsx)."""
+    if os.path.basename(path).startswith("~$"):
+        return ""
+    kind = os.path.splitext(path)[1].lower()
+    return kind if kind in DOCUMENT_KINDS or kind in TEXT_KINDS else ""
+
+
+# The programs reading documents right now, so that Ctrl-C ends them (stop_reading).
+_reading: Final[set["subprocess.Popen[bytes]"]] = set()
+_reading_lock: Final = threading.Lock()
+_stopped: Final = threading.Event()
+
+
+def stop_reading() -> None:
+    with _reading_lock:
+        _stopped.set()
+        for p in _reading:
+            p.kill()
+
+
+@dataclass(frozen=True)
+class Ran:
+    """A reader program's answer; `why` it gave none that counts."""
+    rc: int
+    out: bytes
+    err: str
+    why: str = ""
+
+
+def ran(program: str, *args: str) -> Ran:
+    """One run of a reader's program. Stopped, by its time or a signal, it says nothing about the document: `why`."""
+    exe = shutil.which(program)
+    if exe is None:
+        return Ran(127, b"", "", f"{program} is not here" + (" -- it is macOS' own" if program != "pdftotext" else ""))
+    with _reading_lock:
+        if _stopped.is_set():
+            return Ran(130, b"", "", "interrupted")
+        p = subprocess.Popen([exe, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        _reading.add(p)
+    try:
+        out, e = p.communicate(timeout=READ_BOUND_S)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        return Ran(p.returncode, b"", "", f"{program} did not finish in {READ_BOUND_S}s")
+    finally:
+        with _reading_lock:
+            _reading.discard(p)
+    first = (e.decode(errors="replace").strip().splitlines() or [""])[0]
+    return Ran(p.returncode, out, first, f"{program} was stopped [{p.returncode}]" if p.returncode < 0 else "")
+
+
+def pdf_parts(path: str) -> Parts:
+    r = ran("pdftotext", path, "-")
+    if r.why:
+        return Parts((), r.why, lasting=False)
+    if r.rc != 0:
+        why = "locked by a password" if "ncorrect password" in r.err else r.err
+        return Parts((), f"pdftotext rc {r.rc}" + (f": {why}" if why else ""))
+    # pdftotext ENDS each page with a form feed: what follows the last one is no page
+    return Parts(tuple(Part("", x) for x in r.out.split(b"\f")[:-1]))
+
+
+def word_parts(path: str) -> Parts:
+    """textutil answers 0 whatever happens: that it read nothing, only its stderr says."""
+    if (locked := locked_office(path)):
+        return Parts((), locked)
+    r = ran("textutil", "-convert", "txt", "-stdout", "-encoding", "UTF-8", path)
+    if r.why:
+        return Parts((), r.why, lasting=False)
+    if r.rc != 0 or (r.err and not r.out):
+        said = r.err.rpartition(path)[2].strip(" .")
+        return Parts((), f"textutil rc {r.rc}" + (f": {said}" if said else ""))
+    return Parts((Part("", r.out),))
+
+
+# mdimport's answer: `    kMDItemTextContent = "words";`, the words with \n, \", \Uxxxx and octal
+_SPOTLIGHT_TEXT: Final = re.compile(r'^\s*"?:?(?:[A-Z]+:)*kMDItemTextContent"?\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;"\s]+));', re.M | re.S)
+_SPOTLIGHT_ESCAPE: Final = re.compile(r"\\(?:U([0-9a-fA-F]{4})|([0-7]{3})|(.))", re.S)
+
+
+def spotlight_text(answer: str) -> str | None:
+    """The words in an answer of mdimport's; None: it holds none."""
+    m = _SPOTLIGHT_TEXT.search(answer)
+    if m is None:
+        return None
+
+    def plain(e: re.Match[str]) -> str:
+        if e[3]:
+            return {"n": "\n", "r": "\n", "t": "\t"}.get(e[3], e[3])
+        return chr(int(e[1], 16)) if e[1] else chr(int(e[2], 8))
+    text = _SPOTLIGHT_ESCAPE.sub(plain, m[1]) if m[1] is not None else m[2]
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")      # \Ud83d\Ude00 is ONE character
+
+
+def spotlight_parts(path: str) -> Parts:
+    """Old Excel and PowerPoint: Spotlight's own reader, asked for this one file; nothing goes into Spotlight."""
+    with tempfile.TemporaryDirectory(prefix=f"{NAME}.") as d:
+        answer = os.path.join(d, "answer")
+        r = ran("mdimport", "-t", "-d3", "-o", answer, path)
+        if r.why:
+            return Parts((), r.why, lasting=False)
+        try:
+            with open(answer, encoding="utf-8", errors="replace") as f:
+                text = spotlight_text(f.read())
+        except FileNotFoundError:
+            return Parts((), f"mdimport rc {r.rc}")
+    if text is None:
+        return Parts((), "macOS' reader finds no text in it")
+    return Parts((Part("", text.encode()),))
+
+
+_ENCRYPTED: Final = "EncryptedPackage".encode("utf-16-le")
+
+
+def locked_office(path: str) -> str:
+    """Why an Office file made as a zip cannot be read as one: "locked by a
+    password" (Word, Excel and PowerPoint put it into an old container,
+    LibreOffice says so in its manifest); "" when nothing says so."""
+    import zipfile
+    if os.path.splitext(path)[1].lower() in (".doc", ".dot", ".wbk", ".rtf"):
+        return ""
+    try:
+        with zipfile.ZipFile(path) as z:
+            return ("locked by a password" if "META-INF/manifest.xml" in z.namelist()
+                    and b"encryption-data" in z.read("META-INF/manifest.xml") else "")
+    except _BAD_ZIP():
+        with open(path, "rb") as f:
+            return "locked by a password" if f.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" and _ENCRYPTED in f.read() else ""
+
+
+def _BAD_ZIP() -> tuple[type[Exception], ...]:
+    """What zipfile raises for a file that is none, is broken, locked, or packed in a way it does not know."""
+    import zipfile
+    import zlib
+    return zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError, ValueError, KeyError
+
+
+def _xml_text(xml: str) -> str:
+    import html
+    return html.unescape(re.sub(r"<[^>]*>", "", xml))
+
+
+def sheets_xlsx(sheets: Sequence[str], strings: str) -> list[str]:
+    """The cells of each sheet, a row a line, a tab between two: words as written, a number as Excel keeps it (a date
+    is a number there)."""
+    def words(xml: str) -> str:
+        return _xml_text("".join(re.findall(r"<(?:\w+:)?t(?:\s[^>]*)?>([^<]*)</", re.sub(r"(?s)<((?:\w+:)?rPh)\b.*?</\1>", "", xml))))
+    shared = [words(x) for x in re.findall(r"(?s)<(?:\w+:)?si>(.*?)</(?:\w+:)?si>", strings)]
+    out: list[str] = []
+    for sheet in sheets:
+        rows: list[str] = []
+        for row in re.split(r"</(?:\w+:)?row>", sheet):
+            cells: list[str] = []
+            for said, inner in re.findall(r"(?s)<(?:\w+:)?c\b([^>]*?)(?:/>|>(.*?)</(?:\w+:)?c>)", row):
+                m = re.search(r"<(?:\w+:)?v>([^<]*)</", inner)
+                value = _xml_text(m[1]) if m else words(inner)
+                if m and re.search(r'\bt="s"', said):
+                    value = shared[int(value)] if value.isdigit() and int(value) < len(shared) else ""
+                if value.strip():
+                    cells.append(value)
+            if cells:
+                rows.append("\t".join(cells) + "\n")
+        out.append("".join(rows))
+    return out
+
+
+def slide_pptx(slide: str) -> str:
+    """A slide's words, a paragraph a line."""
+    lines = [_xml_text("".join(re.findall(r"<a:t(?:\s[^>]*)?>([^<]*)</a:t>", x))) for x in slide.split("</a:p>")]
+    return "".join(x + "\n" for x in lines if x.strip())
+
+
+def _paragraphs(xml: str) -> list[str]:
+    """LibreOffice's paragraphs and headings, those with words: a tab, a line break and a run of blanks are elements."""
+    xml = re.sub(r"<text:(?:tab|line-break|s)\b[^>]*/>", " ", xml)
+    found = re.findall(r"(?s)<text:([ph])\b(?:[^>]*[^>/])?>(.*?)</text:\1>", xml)
+    return [w for _, x in found if (w := _xml_text(x)).strip()]
+
+
+def pages_odf(content: str, kind: str) -> list[str]:
+    """The sheets of an .ods, a row a line, a tab between two cells; the slides or drawings of an .odp or .odg, a
+    paragraph a line."""
+    if kind != ".ods":
+        return ["".join(x + "\n" for x in _paragraphs(page)) for page in re.split(r"<draw:page\b", content)[1:]]
+    out: list[str] = []
+    for table in re.split(r"<table:table\b(?!-)", content)[1:]:
+        rows: list[str] = []
+        for row in table.split("</table:table-row>"):
+            cells = [" ".join(_paragraphs(x)) for x in re.split(r"<table:table-cell\b", row)[1:]]
+            if any(cells):
+                rows.append("\t".join(x for x in cells if x) + "\n")
+        out.append("".join(rows))
+    return out
+
+
+def xml_parts(path: str, kind: str) -> Parts:
+    """Excel's and PowerPoint's own files and LibreOffice's: a part per sheet or slide."""
+    import zipfile
+    if (locked := locked_office(path)):
+        return Parts((), locked)
+    try:
+        with zipfile.ZipFile(path) as z:
+            held = {i.filename: i for i in z.infolist()}
+
+            def read(name: str) -> str:
+                if held[name].file_size > MEMBER_MOST:
+                    warn(f"{path}: {name} in it is over {MEMBER_MOST // 1_000_000} MB: left out")
+                    return ""
+                return z.read(held[name]).decode("utf-8", "replace")
+
+            def numbered(pattern: str) -> list[str]:
+                found = [(int(m[1]), n) for n in held if (m := re.fullmatch(pattern, n))]
+                return [n for _, n in sorted(found)]
+            if kind == ".xlsx":
+                sheets = numbered(r"xl/worksheets/sheet(\d+)\.xml")
+                strings = read("xl/sharedStrings.xml") if "xl/sharedStrings.xml" in held else ""
+                texts = sheets_xlsx([read(n) for n in sheets], strings)
+            elif kind == ".pptx":
+                texts = [slide_pptx(read(n)) for n in numbered(r"ppt/slides/slide(\d+)\.xml")]
+            else:
+                texts = pages_odf(read("content.xml"), kind)
+    except _BAD_ZIP():
+        return Parts((), f"not what an {kind} file is inside, or damaged")
+    return Parts(tuple(Part("", x.encode("utf-8", "replace")) for x in texts))
+
+
+def _name_in_zip(i: "zipfile.ZipInfo") -> str:
+    """Its name as it was meant: a Mac writes UTF-8 and does not say so; composed, as one types it."""
+    import unicodedata
+    name = i.filename
+    if not i.flag_bits & 0x800:
+        try:
+            name = name.encode("cp437").decode("utf-8")
+        except UnicodeError:
+            pass
+    return unicodedata.normalize("NFC", name.replace("\n", " ").replace("\t", " "))
+
+
+def zip_parts(path: str) -> Parts:
+    """First a part named "" with the names of the files in the zip, one a
+    line; then the parts of each file my-grep reads or that is a text file,
+    named by its path in the zip. By name only: a zip in the zip, a file
+    locked or damaged or over MEMBER_MOST, and what comes after ZIP_MOST.
+    A file is unpacked, under a name of ours, into a private folder that is
+    gone at the end."""
+    import zipfile
+    found: list[Part] = []
+    try:
+        with zipfile.ZipFile(path) as z, tempfile.TemporaryDirectory(prefix=f"{NAME}.") as d:
+            files = [i for i in z.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/")]
+            names = [_name_in_zip(i) for i in files]
+            left = ZIP_MOST
+            for n, (i, name) in enumerate(zip(files, names)):
+                kind = kind_of(name)
+                if not kind or kind == ".zip" or i.flag_bits & 1 or i.file_size > MEMBER_MOST:
+                    continue
+                left -= i.file_size
+                if left < 0:
+                    warn(f"{path}: over {ZIP_MOST // 1_000_000} MB in it: from {name} on, found by name only")
+                    break
+                try:
+                    data = z.read(i)
+                except _BAD_ZIP():
+                    continue
+                if kind in TEXT_KINDS:
+                    found.append(Part(name, data))
+                    continue
+                inner = os.path.join(d, f"{n}{kind}")
+                with open(inner, "wb") as f:
+                    f.write(data)
+                got = read_parts(inner, kind)
+                os.unlink(inner)
+                if not got.lasting:
+                    return got               # a program is missing or was stopped: not this zip's last word
+                found += [Part(name, x.text) for x in got.parts]
+    except _BAD_ZIP():
+        return Parts((), "not a zip file inside, or damaged")
+    return Parts((Part("", "".join(x + "\n" for x in names).encode("utf-8", "replace")), *found))
+
+
+def read_parts(path: str, kind: str) -> Parts:
+    """The words of the document at PATH, read as KIND, one of DOCUMENT_KINDS:
+    a part per page, sheet or slide. Never changes the document, nor writes
+    beside it."""
+    if kind == ".pdf":
+        return pdf_parts(path)
+    if kind == ".zip":
+        return zip_parts(path)
+    if kind in XML_KINDS:
+        return xml_parts(path, kind)
+    return spotlight_parts(path) if kind in SPOTLIGHT_KINDS else word_parts(path)
+
+
+# ---------------------------------------------------------------------------
 # the cache
 
 How = Literal["cached", "extracted", "failed", "failed-cached"]
@@ -334,7 +668,7 @@ How = Literal["cached", "extracted", "failed", "failed-cached"]
 
 @dataclass(frozen=True)
 class Text:
-    """The text of one PDF version, or why there is none."""
+    """The text of one version of a document, or why there is none."""
     path: str        # the cache entry; "" when there is no text
     how: How
     why: str = ""
@@ -421,7 +755,7 @@ def open_cache(root: str) -> None:
     """Make the cache directory; the per-user tree above it is not ours."""
     parent = os.path.dirname(root)
     if not os.path.isdir(parent):
-        err("00010", f"{parent} does not exist -- your state directory, where the PDFs' "
+        err("00010", f"{parent} does not exist -- your state directory, where the documents' "
                      f"text is cached. Create it once, as root: "
                      + shlex.join(["install", "-d", "-m", "700", "-o", _user(), parent]))
     # the cache takes the tree's mode: a directory as the per-user directory,
@@ -435,80 +769,144 @@ def open_cache(root: str) -> None:
 
 
 def pages_path(txt: str) -> str:
-    """The page map of a cached text: one number per page, its lines."""
+    """The page map of a cached text: for each part the number of its lines, that
+    of its bytes and its name (Part.name), a tab between two."""
     return txt[:-len(".txt")] + ".pages"
 
 
-def text_of(root: str, pdf: str, pdftotext: str) -> Text:
-    """The cached text of `pdf`, extracted first when this version has none.
-    The key is the REAL path (one entry for /docs/x and its real path), the
-    mtime in ns and the size; an older entry of the same path is removed.
-    An entry is the text WITHOUT the form feed pdftotext ends each page
-    with -- grep must see a page's first line as any other -- and its page
-    map, which keeps what the form feeds said."""
+_ways: Final[dict[bool, str]] = {}
+
+
+def way_of(kind: str) -> str:
+    """How a kept text was read, as its entry's name says it: another way
+    (READER_WAY, for a PDF or a zip another pdftotext too) reads once more."""
+    by_pdftotext = kind in (".pdf", ".zip")
+    if by_pdftotext not in _ways:
+        said = READER_WAY
+        exe = shutil.which("pdftotext") if by_pdftotext else None
+        if exe:
+            st = os.stat(exe)
+            said += f" {st.st_size} {st.st_mtime_ns}"
+        _ways[by_pdftotext] = hashlib.sha256(said.encode()).hexdigest()[:8]
+    return _ways[by_pdftotext]
+
+
+def text_of(root: str, path: str, kind: str) -> Text:
+    """The kept text of the document at PATH, read as KIND first when this
+    version has none. The key is the REAL path (one entry for /docs/x and its
+    real path), the mtime in ns, the size, and the way it is read; an older
+    entry of the same path is removed. An entry is the parts one after the
+    other, each ending in a newline -- grep must see a page's first line as
+    any other -- beside its page map, which says where a part begins. For a
+    document without a text it is a marker that holds the why."""
     try:
-        real = os.path.realpath(pdf)
+        real = os.path.realpath(path)
         st = os.stat(real)
     except OSError as e:
         return Text("", "failed", e.strerror or str(e))
     h = hashlib.sha256(os.fsencode(real)).hexdigest()
     shard = os.path.join(text_dir(root), h[:2])
-    stem = f"{h}.{st.st_mtime_ns}.{st.st_size}"
+    stem = f"{h}.{st.st_mtime_ns}.{st.st_size}.{way_of(kind)}"
     txt = os.path.join(shard, stem + ".txt")
     failed = os.path.join(shard, stem + ".failed")
-    dbg(f"{pdf} -> {txt}")
+    dbg(f"{path} -> {txt}")
     if os.path.exists(txt) and os.path.exists(pages_path(txt)):
         os.utime(txt)                    # "last used", for --cleanup
         return Text(txt, "cached")
     if os.path.exists(failed):
         os.utime(failed)
-        return Text("", "failed-cached", "pdftotext failed on this version before")
+        with open(failed, encoding="utf-8", errors="replace") as f:
+            return Text("", "failed-cached", f.read())
     os.makedirs(shard, exist_ok=True)
     tmp = os.path.join(shard, f".tmp.{os.getpid()}.{h}")
     tmp_pages = tmp + ".pages"
     try:
-        p = run([pdftotext, real, tmp], subprocess.DEVNULL, subprocess.DEVNULL, subprocess.PIPE)
-        if p.returncode == 0:
-            with open(tmp, "rb") as f:
-                parts = [x + b"\n" if x and not x.endswith(b"\n") else x
-                         for x in f.read().split(b"\f")]
-            with open(tmp_pages, "w") as f:
-                f.write("".join("%d\n" % x.count(b"\n") for x in parts))
+        got = read_parts(real, kind)
+        if not got.parts and not got.lasting:
+            return Text("", "failed", got.why)       # no word about the document: nothing is kept
+        if got.why:
+            with open(tmp, "w", encoding="utf-8", errors="replace") as f:
+                f.write(got.why)
+            os.replace(tmp, failed)
+            keep, answer = (failed,), Text("", "failed", got.why)
+        else:
+            parts = [(x.name, x.text + b"\n" if x.text and not x.text.endswith(b"\n") else x.text) for x in got.parts]
+            with open(tmp_pages, "w", encoding="utf-8", errors="surrogateescape") as f:
+                f.write("".join("%d\t%d\t%s\n" % (x.count(b"\n"), len(x), name) for name, x in parts))
             with open(tmp, "wb") as f:
-                f.write(b"".join(parts))
+                f.write(b"".join(x for _, x in parts))
             # atomic, the text last: a text there has its page map
             os.replace(tmp_pages, pages_path(txt))
             os.replace(tmp, txt)
-            keep, got = (txt, pages_path(txt)), Text(txt, "extracted")
-        else:
-            first = p.stderr.decode(errors="replace").strip().splitlines()[:1]
-            with open(failed, "w"):
-                pass
-            keep, got = (failed,), Text("", "failed", f"pdftotext rc {p.returncode}"
-                                        + (f": {first[0]}" if first else ""))
+            keep, answer = (txt, pages_path(txt)), Text(txt, "extracted")
+    except OSError as e:
+        return Text("", "failed", e.strerror or str(e))
     finally:
-        for t in (tmp, tmp_pages):
-            if os.path.exists(t):
-                os.unlink(t)
+        for x in (tmp, tmp_pages):
+            if os.path.exists(x):
+                os.unlink(x)
     for name in os.listdir(shard):
         if name.startswith(h + ".") and os.path.join(shard, name) not in keep:
             os.unlink(os.path.join(shard, name))     # an older version's
-    return got
+    return answer
 
 
-def pages_of(txt: str) -> list[tuple[int, int]]:
-    """(page, line on that page) for each line of a cached text."""
-    out: list[tuple[int, int]] = []
-    with open(pages_path(txt)) as f:
-        for page, lines in enumerate(f, 1):
-            out += [(page, line) for line in range(1, int(lines) + 1)]
+def texts_of(root: str, documents: Iterable[tuple[str, str]]) -> Iterator[Text]:
+    """text_of for each (path, kind), in this order, READERS of them read at a time. Ctrl-C ends the programs that read."""
+    from collections import deque
+    from concurrent.futures import Future, ThreadPoolExecutor
+    pool = ThreadPoolExecutor(READERS)
+    under_way: dict[str, "Future[Text]"] = {}        # one read per document, whatever names it was given by
+    waiting: "deque[Future[Text]]" = deque()
+    try:
+        for path, kind in documents:
+            real = os.path.realpath(path)
+            f = under_way.get(real) or pool.submit(text_of, root, path, kind)
+            under_way[real] = f
+            waiting.append(f)
+            while waiting and (waiting[0].done() or len(waiting) > 50 * READERS):
+                yield waiting.popleft().result()
+        while waiting:
+            yield waiting.popleft().result()
+    except BaseException:
+        stop_reading()
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where a line of a kept text is: the part, counted from 1 in its file, and the line in it; for a document in a zip
+    its name there. The list of a zip's names is part 0."""
+    name: str
+    part: int
+    line: int
+
+
+def parts_of(txt: str) -> list[tuple[int, int, str]]:
+    """The page map: each part's number of lines, that of its bytes, and its name."""
+    with open(pages_path(txt), encoding="utf-8", errors="surrogateescape") as f:
+        rows = [x.split("\t", 2) for x in f.read().split("\n")[:-1]]
+    return [(int(lines), int(size), name) for lines, size, name in rows]
+
+
+def places_of(txt: str, zipped: bool) -> list[Place]:
+    """The place of each line of a kept text, of a zip's (ZIPPED) or another document's."""
+    out: list[Place] = []
+    last, part = "", 0
+    for k, (lines, _, name) in enumerate(parts_of(txt)):
+        part = part + 1 if name == last and not (zipped and k == 0) else 0 if zipped and k == 0 else 1
+        last = name
+        out += [Place(name, part, line) for line in range(1, lines + 1)]
     return out
 
 
 # ---------------------------------------------------------------------------
 # a search
 
-EXCLUDE_PDFS: Final = "--exclude=*.[pP][dD][fF]"
+EXCLUDE_DOCUMENTS: Final = ["--exclude=*." + "".join(f"[{c}{c.upper()}]" if c.isalpha() else c for c in kind[1:])
+                            for kind in DOCUMENT_KINDS]
 NO_EXCLUDE: Final[list[str]] = []
 
 def context_on(s: Search) -> bool:
@@ -527,9 +925,9 @@ def context_on(s: Search) -> bool:
 
 
 def search(s: Search, argv_grep: list[str], root: Callable[[], str]) -> int:
-    """grep over the non-PDF files (run A), then over the PDFs' texts (run
-    B), the PDFs' names put back in place of their cache entries. The cache
-    root is asked for only when there are PDFs."""
+    """grep over the files that are no documents (run A), then over the
+    documents' texts (run B), the documents' names put back in place of their
+    cache entries. The cache root is asked for only when there are documents."""
     grep = need("grep", f"{NAME} runs it for every search")
     operands = list(s.operands)
     if not s.has_pattern or (not operands and not s.recursive):
@@ -540,39 +938,39 @@ def search(s: Search, argv_grep: list[str], root: Callable[[], str]) -> int:
 
     PHASE[0] = "listing the files"
     files: list[str] = []
-    to_list = [o for o in operands if o != "-"]      # "-" is stdin: never a PDF
+    to_list = [o for o in operands if o != "-"]      # "-" is stdin: never a document
     if to_list:
         listed = run([grep, *s.words("select"), "-l", "--null", "-e", "", "--", *to_list],
                      subprocess.DEVNULL, subprocess.PIPE, subprocess.DEVNULL)
         files = [os.fsdecode(f) for f in listed.stdout.split(b"\0") if f]
-    pdfs = [f for f in files if f.lower().endswith(".pdf")]
+    documents = [f for f in files if kind_of(f) in DOCUMENT_KINDS]
     names = s.show_names
     rcs: list[int] = []
 
-    # Run A keeps a walk off the PDFs with --exclude. grep applies that to
+    # Run A keeps a walk off the documents with --exclude. grep applies that to
     # the operands too, and would drop, without a word, a FILE named *.pdf
     # that was not listed (one that is not there): such an operand goes to a
     # grep without it, which says what grep says. With no walk, all do.
-    listed_pdfs = set(pdfs)
-    rest = [o for o in operands if o not in listed_pdfs]
+    listed_documents = set(documents)
+    rest = [o for o in operands if o not in listed_documents]
     plain = [o for o in rest
-             if not s.recursive or (o.lower().endswith(".pdf") and not os.path.isdir(o))]
+             if not s.recursive or (kind_of(o) in DOCUMENT_KINDS and not os.path.isdir(o))]
     walked = [o for o in rest if o not in plain]
-    for ops, exclude in ((walked, [EXCLUDE_PDFS]), (plain, NO_EXCLUDE)):
+    for ops, exclude in ((walked, EXCLUDE_DOCUMENTS), (plain, NO_EXCLUDE)):
         if not ops:
             continue
-        PHASE[0] = "searching the files that are not PDFs"
+        PHASE[0] = "searching the files that are no documents"
         a = run([grep, *s.words(*GREP_KINDS), *(["-H"] if names else []),
                  *exclude, "--", *ops])
         rcs.append(a.returncode)
         if a.returncode == 0 and s.has("q", "quiet", "silent"):
             return 0
 
-    if pdfs:
+    if documents:
         # grep puts "--" between two files' context groups: here that is
-        # between run A's last group and the PDFs' first
+        # between run A's last group and the documents' first
         lead = b"--\n" if 0 in rcs and context_on(s) else b""
-        rcs.append(search_pdfs(s, grep, pdfs, root(), names, lead))
+        rcs.append(search_read(s, grep, documents, root(), names, lead))
     if s.has("q", "quiet", "silent") and 0 in rcs:
         return 0
     if 2 in rcs:
@@ -595,21 +993,23 @@ def records(stream: IO[bytes], end: bytes) -> Iterator[bytes]:
         yield left
 
 
-def search_pdfs(s: Search, grep: str, pdfs: list[str], root: str, names: bool,
+def search_read(s: Search, grep: str, documents: list[str], root: str, names: bool,
                 lead: bytes) -> int:
-    """Run B: grep over the cached texts, each line given back its PDF.
-    `lead` is written before the first line, if there is one."""
-    PHASE[0] = "extracting the PDFs' text"
-    pdftotext = need("pdftotext", "it extracts the text of PDFs (Homebrew: poppler)")
+    """Run B: grep over the kept texts, each line given back its document --
+    in a zip the file in it: such a line is named <zip>/<file>, also where
+    grep names no file, unless -h. `lead` is written before the first line,
+    if there is one."""
+    PHASE[0] = "reading the documents' text"
+    if any(kind_of(f) == ".pdf" for f in documents):
+        need("pdftotext", "it extracts the text of PDFs (Homebrew: poppler)")
     open_cache(root)
     shown: dict[str, str] = {}
     failed = 0
     count: dict[How, int] = {"cached": 0, "extracted": 0, "failed": 0, "failed-cached": 0}
-    for pdf in pdfs:
-        t = text_of(root, pdf, pdftotext)
+    for document, t in zip(documents, texts_of(root, ((f, kind_of(f)) for f in documents))):
         count[t.how] += 1
         if t.path:
-            # a PDF given twice (by two names, or one name twice) is searched
+            # a document given twice (by two names, or one name twice) is searched
             # twice, as grep does a text file: its entry under another
             # spelling of the same path, so each result finds its name
             d, base = os.path.split(t.path)
@@ -617,19 +1017,19 @@ def search_pdfs(s: Search, grep: str, pdfs: list[str], root: str, names: bool,
             while path in shown:
                 d = os.path.join(d, ".")
                 path = os.path.join(d, base)
-            shown[path] = pdf
+            shown[path] = document
         else:
             failed += 1
             if not s.has("s", "no-messages"):
-                warn(f"{pdf}: no text ({t.why})")
-    say(f"{len(pdfs)} PDF(s): {count['cached']} cached, {count['extracted']} extracted, "
+                warn(f"{document}: no text ({t.why})")
+    say(f"{len(documents)} document(s): {count['cached']} cached, {count['extracted']} extracted, "
         f"{failed} without text ({count['failed-cached']} known from before)")
     if not shown:
         return 2
 
-    PHASE[0] = "searching the PDFs' text"
+    PHASE[0] = "searching the documents' text"
     tdir = os.fsencode(text_dir(root))
-    entry = re.compile(re.escape(tdir) + rb"/[0-9a-f]{2}(?:/\.)*/[0-9a-f]{64}\.\d+\.\d+\.txt")
+    entry = re.compile(re.escape(tdir) + rb"/[0-9a-f]{2}(?:/\.)*/[0-9a-f]{64}\.\d+\.\d+\.[0-9a-f]{8}\.txt")
     head = re.compile(rb"(" + entry.pattern + rb")([:-]?)(.*)", re.S)
     counting = s.has("c", "count")
     numbered = s.has("n", "line-number") and not counting
@@ -640,7 +1040,11 @@ def search_pdfs(s: Search, grep: str, pdfs: list[str], root: str, names: bool,
     # the "--" between context groups still with a newline
     nul = s.has("z", "null-data") and not (listing or s.has("c", "count", "o", "only-matching"))
     end = b"\0" if nul else b"\n"
-    pages: dict[str, list[tuple[int, int]]] = {}
+    # which file of a zip a line is in, only its number says: grep gives it,
+    # and it is taken out again where it was not asked for
+    one_line = s.has("z", "null-data")       # to -z a text is one line
+    zips = {path for path, f in shown.items() if kind_of(f) == ".zip"} if not (listing or counting or one_line) else set[str]()
+    places: dict[str, list[Place]] = {}
     out = sys.stdout.buffer
     tty = out.isatty()
     # a line at once: on a terminal, and where --line-buffered asks for it
@@ -650,6 +1054,8 @@ def search_pdfs(s: Search, grep: str, pdfs: list[str], root: str, names: bool,
     if tty:                              # grep's "auto" sees our pipe, not the terminal
         keep = ["--color=always" if w in ("--color", "--colour", "--color=auto", "--colour=auto")
                 else w for w in keep]
+    if zips and not numbered:
+        keep.append("-n")
     cmd = [grep, *keep, "-H", "--", *shown]
     say(shlex.join(cmd))
     with tempfile.TemporaryFile() as errf:
@@ -670,20 +1076,23 @@ def search_pdfs(s: Search, grep: str, pdfs: list[str], root: str, names: bool,
             if listing:
                 out.write(name + (b"\0" if s.null else b"\n"))
                 continue
-            if numbered:
+            in_zip = False
+            if numbered or zips:
                 n = re.match(rb"(\d+)([:-])", rest)
                 if n is not None:
-                    i = int(n.group(1))
-                    if s.has("z", "null-data"):      # to -z the text is one line
-                        pg, ln = 1, i
+                    if one_line:
+                        at = Place("", 1, int(n.group(1)))
                     else:
-                        if path not in pages:
-                            pages[path] = pages_of(path)
-                        pg, ln = pages[path][i - 1]
-                    rest = b"P%d.L%d" % (pg, ln) + n.group(2) + rest[n.end():]
+                        if path not in places:
+                            places[path] = places_of(path, path in zips)
+                        at = places[path][int(n.group(1)) - 1]
+                    in_zip = path in zips
+                    if at.name:
+                        name += b"/" + at.name.encode("utf-8", "surrogateescape")
+                    rest = (b"P%d.L%d" % (at.part, at.line) + n.group(2) if numbered else b"") + rest[n.end():]
             # --null: a NUL after the name -- but ":" before a count, as grep
             after = b"\0" if s.null and not counting else sep
-            out.write((name + after if names else b"") + rest + end)
+            out.write((name + after if names or in_zip and not s.has("h", "no-filename") else b"") + rest + end)
             if at_once:
                 out.flush()
         rc = p.wait()
@@ -698,6 +1107,55 @@ def search_pdfs(s: Search, grep: str, pdfs: list[str], root: str, names: bool,
 
 
 # ---------------------------------------------------------------------------
+# --texts
+
+def give_texts(root: str) -> int:
+    """`--texts`: the paths on stdin, each ended by a NUL; for each, in this
+    order, `<path> NUL <state> NUL <bytes> NUL <text>`, as it comes: `read`,
+    its parts each ended by a form feed; `plain`, a text file, which is its
+    own text; `none <why>`; `gone`. A file whose ending says nothing is a PDF
+    when it starts as one."""
+    PHASE[0] = "reading the documents' text"
+    open_cache(root)
+    paths = [os.fsdecode(x) for x in sys.stdin.buffer.read().split(b"\0") if x]
+
+    def kind_inside(path: str) -> str:
+        """"" for what is no file my-grep reads, or not there."""
+        kind = kind_of(path) if os.path.isfile(path) else ""
+        if kind or not os.path.isfile(path):
+            return kind
+        try:
+            with open(path, "rb") as f:
+                return ".pdf" if f.read(5) == b"%PDF-" else ""
+        except OSError:
+            return ""
+
+    def parts(txt: str) -> bytes:
+        text: list[bytes] = []
+        with open(txt, "rb") as f:
+            for _, size, _ in parts_of(txt):
+                text += [f.read(size), b"\f"]
+        return b"".join(text)
+    asked = [(x, kind_inside(x)) for x in paths]
+    texts = texts_of(root, [(x, kind) for x, kind in asked if kind in DOCUMENT_KINDS])
+    out = sys.stdout.buffer
+    for path, kind in asked:
+        got = next(texts) if kind in DOCUMENT_KINDS else None
+        text = b""
+        if not os.path.exists(path):
+            state = "gone"
+        elif got is None:
+            state = "plain" if kind else "none not a kind it reads"
+        elif got.path:
+            state, text = "read", parts(got.path)
+        else:
+            state = "none " + got.why.replace("\0", " ")
+        out.write(os.fsencode(path) + b"\0" + state.encode("utf-8", "replace") + b"\0%d\0" % len(text) + text)
+    out.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # --cleanup
 
 AGE_UNITS: Final = {"d": 1, "w": 7, "m": 30, "y": 365}
@@ -707,7 +1165,7 @@ TMP_STALE_S: Final = 3600    # no run is still writing a temp file after an hour
 def cleanup(args: list[str], root: str) -> int:
     """`--cleanup <age> [go]`: count (or, with go, remove) the cache entries
     unused for longer than <age> -- the cached texts, and the markers of
-    PDFs pdftotext could not read -- and what a killed run left: its temp
+    documents that could not be read -- and what a killed run left: its temp
     files, and a page map whose text never arrived; --verbose lists them."""
     if not args or len(args) > 2 or (len(args) == 2 and args[1] != "go"):
         err("00012", f"usage: {NAME} --cleanup <age> [go]   (age: 90d, 12w, 6m, 1y)")
@@ -754,7 +1212,7 @@ def cleanup(args: list[str], root: str) -> int:
             sys.stdout.write(f"   > {path}\n")
     mb = sum(n for _, n in old) / 1e6
     what = (f"{len(old)} cached text(s) ({mb:.1f} MB) and {len(marks)} marker(s) of an "
-            f"unreadable PDF unused for {age}+, {len(orphans)} page map(s) without a text "
+            f"unreadable document unused for {age}+, {len(orphans)} page map(s) without a text "
             f"older than that, {len(tmps)} temp file(s) older than an hour, in {tdir}")
     if not gone:
         sys.stdout.write(f"nothing to remove: 0 cached texts and 0 markers unused for {age}+, "
@@ -781,37 +1239,58 @@ def build_id() -> str:
 
 USAGE: Final = f"""\
 usage: {NAME} [--verbose] [--debug] [GREP OPTIONS] [<PATTERN>] [<FILE|DIR>...]
+       {NAME} --texts
        {NAME} --cleanup <AGE> [go]
        {NAME} --run-tests [<FILTER>]
        {NAME} --help
 
 BSD grep 2.6 (macOS's), with the same options and the same meaning, that
-also searches PDFs: a file named *.pdf (in any case) among the files grep would
-search is searched in its text. The text comes from pdftotext and is cached
-in <DATA_BASE_DIR>/<user>/{NAME}/text/, one entry per PDF real path (a
-link and its target share one), mtime and size -- nothing is written beside
-a PDF. DATA_BASE_DIR comes from {_site_conf}
+also searches the words of documents. By a file's ending, in any case:
+  .pdf                               pdftotext (poppler's)
+  .docx .doc .rtf .wbk .odt, their
+  templates .dotx .dot .ott          textutil (macOS' own)
+  .xlsx .pptx .ods .odp .odg         {NAME} itself
+  .xls .ppt                          mdimport (macOS' own)
+  .zip                               the names of the files in it, and the
+                                     words of those that are one of these
+                                     or a text file
+Such a file, among the files grep would search, is searched in its text. The
+text is kept in <DATA_BASE_DIR>/<user>/{NAME}/text/, one entry per real
+path (a link and its target share one), mtime and size -- nothing is written
+beside a document. DATA_BASE_DIR comes from {_site_conf}
 (/var/db without it).
 With no FILE (and no -r), grep reads stdin, untouched.
 
-PDF results come after the other files' results. With -n, a PDF line is
-numbered P<page>.L<line on that page>: x.pdf:P3.L12:text. -b counts the
-bytes of the extracted text, and to -z that text is one line. pdftotext
-ends each page's text with an empty line: -c '' and -v count it, and '^$'
-matches it as the page's last line.
+Documents' results come after the other files' results. With -n, their lines
+are numbered P<page, sheet or slide>.L<line on that page>: x.pdf:P3.L12:text;
+a Word file, an .xls and a .ppt are one page. A line in a zip is named after
+both, unless -h: steuer.zip/brief.pdf:P2.L3:text -- one of the names in it is
+steuer.zip:P0.L<n>; -l, -L and -c name the zip. By name only: a zip in a zip,
+a file in it that is locked, damaged or over {MEMBER_MOST // 1_000_000} MB. -b counts the
+bytes of the text, and to -z that text is one line. pdftotext ends each
+page's text with an empty line: -c '' and -v count it, and '^$' matches it as
+the page's last line.
 
-{NAME}'s own options (-D is grep's --devices, never --debug); --cleanup
-and --run-tests are commands, the first word after --verbose or --debug:
+{NAME}'s own options (-D is grep's --devices, never --debug); --texts,
+--cleanup and --run-tests are commands, the first word after --verbose or
+--debug:
   --verbose            also print, on stderr, each grep command before it
-                       runs and how many PDF texts were cached or extracted
+                       runs and how many texts were cached or extracted
   --debug              --verbose, plus how the arguments were read and each
-                       PDF's cache entry
+                       document's cache entry
   -0                   --null, a NUL after each file name (as xargs -0) --
                        the one option that is not grep's: its -0, a context
                        of 0 lines, is -C 0 here
   -V, --version        {NAME}'s version and build id, then grep's own
+  --texts              the texts for another program: the paths on stdin, each
+                       ended by a NUL; for each, in this order,
+                       <path> NUL <state> NUL <bytes> NUL <text>. State: read
+                       (each page of the text ended by a form feed); plain (a
+                       text file: read it yourself, 0 bytes); none <why>; gone.
+                       A file whose ending says nothing is a PDF when it
+                       starts as one
   --cleanup <AGE>      say how many cache entries (texts, and markers of
-                       unreadable PDFs) were unused for longer than AGE
+                       unreadable documents) were unused for longer than AGE
                        (90d, 12w, 6m = 180 days, 1y) and what a killed run
                        left: page maps without a text older than AGE, temp
                        files older than an hour; --verbose lists them;
@@ -823,9 +1302,10 @@ and --run-tests are commands, the first word after --verbose or --debug:
                        first)
 
 Commands come from PATH: grep -- BSD grep, whose options these are; GNU
-grep is not supported -- and pdftotext (poppler's).
-A PDF pdftotext cannot read is reported on stderr (unless -s) and makes the
-exit status 2, like a file grep cannot read; the other results still print.
+grep is not supported -- and the readers above. A document without a text
+(damaged, locked by a password, its reader not here) is reported on stderr
+(unless -s) and makes the exit status 2, like a file grep cannot read; the
+other results still print.
 """
 
 
@@ -879,7 +1359,7 @@ def main(argv: Sequence[str], state_root: str = "", log_root: str = "") -> int:
 def _main(args: list[str], root: Callable[[], str]) -> int:
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)    # `| head` ends us as it ends grep
     VRB[0] = DBG[0] = False
-    # --run-tests and --cleanup are commands of their own, the first word
+    # --run-tests, --cleanup and --texts are commands of their own, the first word
     # that is not --verbose or --debug; those two may stand anywhere in them
     own = ("--verbose", "--debug")
     lead = 0
@@ -891,6 +1371,10 @@ def _main(args: list[str], root: Callable[[], str]) -> int:
         rest = [a for a in args[lead + 1:] if a not in own]
         if args[lead] == "--run-tests":
             return run_tests(rest[0] if rest else "")
+        if args[lead] == "--texts":
+            if rest:
+                err("00017", f"usage: {NAME} --texts   (the paths on stdin, each ended by a NUL)")
+            return give_texts(root())
         return cleanup(rest, root())
     PHASE[0] = "reading the arguments"
     s = parse(args)
@@ -1002,12 +1486,12 @@ class T:
         return count
 
     def stall_pdftotext(self) -> str:
-        """A pdftotext that writes partial text, then hangs. The file it
+        """A pdftotext that gives partial text, then hangs. The file it
         returns holds its pid, written after the partial text and renamed
         into place: once it exists, the partial text is there too."""
         pid = os.path.join(self.root, "pdftotext.pid")
         q = shlex.quote(pid)
-        self.wrap_pdftotext(f'printf partial > "$2"\necho $$ > {q}.tmp\nmv {q}.tmp {q}\nexec sleep 60\n')
+        self.wrap_pdftotext(f'printf partial\necho $$ > {q}.tmp\nmv {q}.tmp {q}\nexec sleep 60\n')
         return pid
 
     def wait_for(self, path: str, bound: float = 60.0) -> None:
@@ -1271,11 +1755,10 @@ def t_crash(t: T) -> None:
     p.communicate()
     with open(pid) as f:
         os.kill(int(f.read()), signal.SIGKILL)
-    t.is_("killed mid-write: a temp file, no entry",
-          [os.path.basename(e)[:5] for e in t.entries()], [".tmp."])
+    t.is_("killed while a document is read: nothing kept", t.files(), [])
     os.remove(os.path.join(t.root, "bin", "pdftotext"))
     t.is_("the next run extracts and matches", t.run("beta", "x.pdf")[:2], (0, "beta pdf\n"))
-    t.is_("...one entry beside the old temp file", len(t.entries()), 2)
+    t.is_("...one entry", (len(t.entries()), t.paired()), (1, True))
 
 
 def t_interrupt(t: T) -> None:
@@ -1288,7 +1771,7 @@ def t_interrupt(t: T) -> None:
     text = e.decode()
     t.is_("Ctrl-C: rc 130, one line, no traceback",
           (p.returncode, len(text.splitlines()), "Traceback" in text), (130, 1, False))
-    t.has("...saying where it stopped", text, "while extracting the PDFs' text")
+    t.has("...saying where it stopped", text, "while reading the documents' text")
     t.is_("...and no temp file, no entry left", t.entries(), [])
 
 
@@ -1305,6 +1788,186 @@ def t_failure(t: T) -> None:
     t.is_("-q: a match in another PDF is rc 0, as grep -q beside a file it cannot read",
           t.run("-q", "beta", "bad.pdf", "good.pdf")[:2], (0, ""))
     t.is_("-q without a match: still rc 2", t.run("-q", "zzz", "bad.pdf", "good.pdf")[:2], (2, ""))
+
+
+def make_zip(files: Sequence[tuple[str, bytes]]) -> bytes:
+    import io
+    import zipfile
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files:
+            z.writestr(name, data)
+    return out.getvalue()
+
+
+def make_ods(sheets: Sequence[Sequence[Sequence[str]]], kind: str = "table") -> bytes:
+    """A LibreOffice table: sheets of rows of cells, an empty cell written as LibreOffice does."""
+    def cell(x: str) -> str:
+        return (f'<table:table-cell office:value-type="string"><text:p>{x}</text:p></table:table-cell>' if x
+                else '<table:table-cell table:number-columns-repeated="3"/>')
+    body = "".join(f'<table:table table:name="S{k}"><table:table-column/>'
+                   + "".join("<table:table-row>" + "".join(map(cell, row)) + "</table:table-row>" for row in rows)
+                   + "</table:table>" for k, rows in enumerate(sheets))
+    return make_zip([("mimetype", b"x"), ("META-INF/manifest.xml", b"<manifest/>"), ("content.xml", f"<office:document>{body}</office:document>".encode())])
+
+
+def make_xlsx(sheets: Sequence[Sequence[str]]) -> bytes:
+    """An Excel file: the first word of a row as a shared string, the others in the cell."""
+    strings = [row.split()[0] for sheet in sheets for row in sheet]
+    files = [("xl/sharedStrings.xml", ("<sst>" + "".join(f"<si><t>{x}</t></si>" for x in strings) + "</sst>").encode())]
+    n = 0
+    for k, sheet in enumerate(sheets, 1):
+        rows = ""
+        for row in sheet:
+            rows += f'<row><c r="A1" t="s"><v>{n}</v></c>' + "".join(f"<c><v>{x}</v></c>" for x in row.split()[1:]) + "</row>"
+            n += 1
+        files.append((f"xl/worksheets/sheet{k}.xml", f"<worksheet>{rows}</worksheet>".encode()))
+    return make_zip(files)
+
+
+def t_office(t: T) -> None:
+    t.write("kosten.ods", make_ods([[["Titel"]], [["", "Garage"], ["Miete &amp; Strom", "", "850"]]]))
+    t.write("liste.XLSX", make_xlsx([["Titel 1"], ["Garage 2", "Miete 850"]]))
+    slide = b"<p:sld><a:p><a:r><a:t>Die </a:t></a:r><a:r><a:t>Miete</a:t></a:r></a:p></p:sld>"
+    t.write("vortrag.pptx", make_zip([("ppt/slides/slide10.xml", slide), ("ppt/slides/slide2.xml", b"<a:p><a:t>Garage</a:t></a:p>")]))
+    page = "<draw:page><text:h>{}</text:h><text:p>mit<text:tab/>Tab</text:p></draw:page>"
+    t.write("folien.odp", make_zip([("content.xml", (page.format("Garage") + page.format("<text:span>Mie</text:span>te")).encode())]))
+    want = ("./folien.odp:P2.L1:Miete\n./kosten.ods:P2.L2:Miete & Strom\t850\n"
+            "./liste.XLSX:P2.L2:Miete\t850\n./vortrag.pptx:P2.L1:Die Miete\n")
+    rc, out, e = t.run("-rn", "Miete", ".")
+    t.is_("sheets and slides, in their order, a row a line, a paragraph a line",
+          (rc, "".join(sorted(out.splitlines(True))), e), (0, want, ""))
+    t.is_("a blank for a tab", t.run("mit Tab", "folien.odp")[:2], (0, "mit Tab\nmit Tab\n"))
+    whole = make_ods([[["Miete"]]])
+    t.write("halb.ods", whole[:len(whole) // 2])
+    rc, out, e = t.run("Miete", "halb.ods")
+    t.is_("cut in half: no text, the why said, rc 2", (rc, out, "halb.ods: no text (not what an .ods file is inside" in e), (2, "", True))
+    t.write("~$liste.xlsx", b"\x05Jane Doe" + bytes(150))
+    t.is_("the note Excel lays beside an open file is no document", t.run("-r", "Garage", ".", "--include=~*")[1:], ("", ""))
+    t.write("zu.ods", make_zip([("META-INF/manifest.xml", b"<manifest:encryption-data/>"), ("content.xml", b"\x00\x01")]))
+    t.write("zu.xlsx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(600) + _ENCRYPTED)
+    t.is_("locked by a password: said, LibreOffice's and Excel's, the second time too",
+          [t.run("x", f)[2].count("locked by a password") for f in ("zu.ods", "zu.xlsx", "zu.xlsx")], [1, 1, 1])
+
+
+def t_word(t: T) -> None:
+    if shutil.which("textutil") is None:
+        t.write("a.docx", make_zip([("word/document.xml", b"<x/>")]))
+        t.has("no textutil: said", t.run("x", "a.docx")[2], "textutil is not here -- it is macOS' own")
+        return
+    src = t.write("a.txt", "Miete M\u00fcll\n".encode())
+    for kind in ("docx", "doc", "rtf", "odt"):
+        subprocess.run(["textutil", "-convert", kind, src, "-output", os.path.join(t.tree, f"brief.{kind}")], check=True)
+    shutil.copy(os.path.join(t.tree, "brief.odt"), os.path.join(t.tree, "vorlage.ott"))
+    t.is_("Word's and LibreOffice's letters, one page each",
+          sorted(t.run("-rn", "--exclude=*.txt", "Miete", ".")[1].splitlines()),
+          [f"./{f}:P1.L1:Miete M\u00fcll" for f in ("brief.doc", "brief.docx", "brief.odt", "brief.rtf", "vorlage.ott")])
+    with open(os.path.join(t.tree, "brief.docx"), "rb") as f:
+        t.write("halb.docx", f.read()[:900])
+    rc, _, e = t.run("Miete", "halb.docx")
+    t.is_("a damaged one: textutil's rc 0 is not believed", (rc, "halb.docx: no text (textutil rc 0: " in e), (2, True))
+
+
+def t_old_office(t: T) -> None:
+    t.is_("mdimport's answer: its quoting undone", spotlight_text(
+        '{\n    ":MD:kMDItemPath" = "/x";\n    kMDItemTextContent = "M\\U00fcll \\"A\\" 1\\n\\Ud83d\\Ude00 \\\\n; x";\n    y = 1;\n}'),
+        'M\u00fcll "A" 1\n\U0001f600 \\n; x')
+    t.is_("a single word stands without quotes; none is none",
+          (spotlight_text("    kMDItemTextContent = Miete;\n"), spotlight_text("{\n    x = 1;\n}")), ("Miete", None))
+    stub = os.path.join(t.root, "bin", "mdimport")
+    with open(stub, "w") as f:
+        f.write('#!/bin/dash\ncase $5 in *leer*) echo "{ x = 1; }" > "$4";; *) echo \'    kMDItemTextContent = "Miete\\\\n850";\' > "$4";; esac\n')
+    os.chmod(stub, 0o755)
+    t.write("alt.xls", b"x")
+    t.write("leer.ppt", b"x")
+    rc, out, e = t.run("-n", "850", "alt.xls", "leer.ppt")
+    t.is_("an old Excel file is one page; one without words is said", (rc, out, "leer.ppt: no text (macOS' reader finds no text in it)" in e),
+          (2, "alt.xls:P1.L2:850\n", True))
+
+
+def t_zip(t: T) -> None:
+    brief = make_pdf([["seite eins"], ["miete zwei"], ["drei"]])
+    t.write("steuer.zip", make_zip([("a.pdf", make_pdf([["miete a"], ["b"]])), ("post/brief.pdf", brief), ("liste.csv", b"x\nmiete;1\n"),
+                                    ("../../evil.pdf", make_pdf([["evil words"]])), ("bild.jpg", b"miete"), ("innen.zip", make_zip([("miete.txt", b"tief")])),
+                                    ("Miete 2026.xyz", b""), ("__MACOSX/post/._brief.pdf", b"miete"), ("kaputt.pdf", b"miete")]))
+    before = t.snapshot()
+    asked, real = os.path.join(t.root, "asked"), shutil.which("pdftotext") or "pdftotext"
+    t.wrap_pdftotext(f'printf "%s\\n" "$1" >> {shlex.quote(asked)}\nexec {shlex.quote(real)} "$@"\n')
+    rc, out, e = t.run("-rni", "miete", ".")
+    with open(asked) as f:
+        read = f.read().splitlines()
+    t.is_("each file is unpacked under a name of ours into one private folder, gone at the end",
+          (sorted(os.path.basename(x) for x in read), len({os.path.dirname(x) for x in read}), any(os.path.exists(x) for x in read)),
+          (["0.pdf", "1.pdf", "3.pdf", "7.pdf"], 1, False))
+    t.is_("each hit named by the file in the zip, its pages counted from 1; the names are P0",
+          (rc, out, e), (0, "./steuer.zip:P0.L7:Miete 2026.xyz\n./steuer.zip/a.pdf:P1.L1:miete a\n./steuer.zip/post/brief.pdf:P2.L1:miete zwei\n"
+                            "./steuer.zip/liste.csv:P1.L2:miete;1\n", ""))
+    t.is_("without -n: the names all the same, also of one zip; -h: none",
+          (t.run("miete", "steuer.zip")[1], t.run("-h", "miete a", "steuer.zip")[1]),
+          ("steuer.zip/a.pdf:miete a\nsteuer.zip/post/brief.pdf:miete zwei\nsteuer.zip/liste.csv:miete;1\n", "miete a\n"))
+    t.is_("-l, -c: the zip, once: a path that exists", (t.run("-rl", "miete", ".")[1], t.run("-rc", "miete", ".")[1]), ("./steuer.zip\n", "./steuer.zip:3\n"))
+    t.is_("a name that climbs out writes nothing outside", (t.run("evil words", "steuer.zip")[1], t.snapshot()),
+          ("steuer.zip/../../evil.pdf:evil words\n", before))
+    locked = bytearray(make_zip([("geheim.txt", b"miete")]))
+    for sign, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        locked[locked.index(sign) + at] |= 1
+    t.write("zu.zip", bytes(locked))
+    t.is_("a locked file: by its name", (t.run("geheim", "zu.zip")[:2], t.run("miete", "zu.zip")[:2]),
+          ((0, "zu.zip:geheim.txt\n"), (1, "")))
+    t.write("kein.zip", b"nothing")
+    t.has("no zip inside: said", t.run("x", "kein.zip")[2], "kein.zip: no text (not a zip file inside, or damaged)")
+    mac = make_zip([("Mu\u0308ll.txt", b"x")])
+    raw = "Mu\u0308ll.txt".encode()
+    t.write("mac.zip", mac.replace(b"\x00\x08", b"\x00\x00") if raw in mac else mac)
+    t.is_("a Mac's name, found as it is typed", t.run("-c", "M\u00fcll", "mac.zip")[1], "1\n")
+
+
+def t_way(t: T) -> None:
+    """A better reader reads each document once more, and the text it replaces goes."""
+    t.write("x.ods", make_ods([[["Miete"]]]))
+    path, root = os.path.join(t.tree, "x.ods"), t.state
+    os.makedirs(text_dir(root))
+    was = READER_WAY
+    try:
+        first = [text_of(root, path, ".ods").how for _ in range(2)]
+        _ways.clear()
+        globals()["READER_WAY"] = "another"
+        t.is_("kept; read once more another way; the older entry gone",
+              (first, [text_of(root, path, ".ods").how for _ in range(2)], len(t.entries()), t.paired()),
+              (["extracted", "cached"], ["extracted", "cached"], 1, True))
+    finally:
+        globals()["READER_WAY"] = was
+        _ways.clear()
+    stub = os.path.join(t.root, "bin", "textutil")
+    with open(stub, "w") as f:
+        f.write("#!/bin/dash\nkill -9 $$\n")
+    os.chmod(stub, 0o755)
+    t.write("a.rtf", b"x")
+    held = t.files()
+    t.is_("a reader that was stopped says nothing about the document: said, not kept",
+          (t.run("x", "a.rtf")[2].count("textutil was stopped [-9]"), t.files()), (1, held))
+
+
+def t_texts(t: T) -> None:
+    t.write("a.pdf", make_pdf([["eins"], ["zwei"]]))
+    t.write("b.csv", b"x;y\n")
+    t.write("Schal pdf", make_pdf([["Schal"]]))
+    t.write("neue\nzeile.ods", make_ods([[["Miete"]], []]))
+    t.write("foto.jpg", b"x")
+    t.write("kaputt.pdf", b"x")
+    asked = ["a.pdf", "b.csv", "fort.pdf", "Schal pdf", "neue\nzeile.ods", "foto.jpg", "a.pdf", "kaputt.pdf", "."]
+    want = [("a.pdf", "read", "eins\n\n\fzwei\n\n\f"), ("b.csv", "plain", ""), ("fort.pdf", "gone", ""), ("Schal pdf", "read", "Schal\n\n\f"),
+            ("neue\nzeile.ods", "read", "Miete\n\f\f"), ("foto.jpg", "none not a kind it reads", ""), ("a.pdf", "read", "eins\n\n\fzwei\n\n\f")]
+    for turn in ("read", "kept"):
+        rc, out, e = t.run("--texts", stdin=b"".join(x.encode() + b"\0" for x in asked))
+        rows: list[tuple[str, str, str]] = []
+        while out:
+            path, state, n, out = out.split("\0", 3)
+            rows.append((path, state, out[:int(n)]))
+            out = out[int(n):]
+        t.is_(f"{turn}: every path answered, in the order asked, its pages each ended", (rc, rows[:7], e), (0, want, ""))
+        t.is_(f"{turn}: the why of a damaged one, a folder is none", ([x[:2] for x in rows[7:]][0][1].startswith("none pdftotext rc 1: "), rows[8][1]),
+              (True, "none not a kind it reads"))
 
 
 def t_cleanup(t: T) -> None:
@@ -1369,7 +2032,7 @@ def t_face(t: T) -> None:
     t.is_("--verbose after other words: the same", t.run("beta", "a.txt", "--verbose", "x.pdf"), v)
     t.is_("--ver is still grep's --version, not an ambiguous --verbose", t.run("--ver")[:2], t.run("-V")[:2])
     t.is_("...plus the commands and the PDF count on stderr",
-          (d[2], " >>> " in v[2], "1 PDF(s): 1 cached, 0 extracted" in v[2]), ("", True, True))
+          (d[2], " >>> " in v[2], "1 document(s): 1 cached, 0 extracted" in v[2]), ("", True, True))
     for cmd in ("--cleanup", "--run-tests"):
         rc, _, e = t.run("-i", cmd, "90d")
         t.is_(f"{cmd} after an option: an ERROR saying it stands first",
@@ -1532,9 +2195,15 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("cache: hit, new mtime, new size, symlink", t_cache),
     ("cache mode: the per-user tree's", t_mode),
     ("-n on a PDF: P<page>.L<line>", t_pages),
-    ("crash-safe: killed mid-write", t_crash),
+    ("crash-safe: killed while reading", t_crash),
     ("Ctrl-C: rc 130, one line", t_interrupt),
     ("a PDF without text", t_failure),
+    ("Excel, PowerPoint, LibreOffice: sheets and slides", t_office),
+    ("Word and its kin, by textutil", t_word),
+    ("old Excel and PowerPoint, by Spotlight's reader", t_old_office),
+    ("a zip: the names in it, and the words of its files", t_zip),
+    ("read once more when the reader is another", t_way),
+    ("--texts: the texts for another program", t_texts),
     ("--cleanup <age> [go]", t_cleanup),
     ("--help, --verbose, unknown option, -V", t_face),
     ("--line-buffered: a PDF line at once, into a pipe too", t_line_buffered),
