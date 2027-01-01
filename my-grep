@@ -341,7 +341,7 @@ SPOTLIGHT_KINDS: Final = (".xls", ".ppt")
 DOCUMENT_KINDS: Final = (".pdf", *TEXTUTIL_KINDS, *XML_KINDS, *SPOTLIGHT_KINDS, ".zip")
 TEXT_KINDS: Final = (".txt", ".csv", ".tsv", ".eml", ".ics", ".md", ".html", ".htm", ".xml", ".json")   # their own text
 
-READER_WAY: Final = "1"               # raised when read_parts reads better: every kept text is then read once more
+READER_WAY: Final = "2"               # raised when read_parts reads better: every kept text is then read once more
 MEMBER_MOST: Final = 50_000_000       # bytes of one file in a zip, one sheet, one slide: a zip can claim any size
 ZIP_MOST: Final = 1_000_000_000       # bytes of one zip's files unpacked in all
 READ_BOUND_S: Final = 300             # a program still reading one document after that is stopped
@@ -429,10 +429,10 @@ def pdf_parts(path: str) -> Parts:
     return Parts(tuple(Part("", x) for x in r.out.split(b"\f")[:-1]))
 
 
-def word_parts(path: str) -> Parts:
+def word_parts(path: str, kind: str) -> Parts:
     """textutil answers 0 whatever happens: that it read nothing, only its stderr says."""
-    if (locked := locked_office(path)):
-        return Parts((), locked)
+    if (why := bad_office(path, kind)):
+        return Parts((), why)
     r = ran("textutil", "-convert", "txt", "-stdout", "-encoding", "UTF-8", path)
     if r.why:
         return Parts((), r.why, lasting=False)
@@ -481,12 +481,17 @@ def spotlight_parts(path: str) -> Parts:
 _ENCRYPTED: Final = "EncryptedPackage".encode("utf-16-le")
 
 
-def locked_office(path: str) -> str:
+def _not_kind(kind: str) -> str:
+    return f"not what {'an' if kind[1] in 'ox' else 'a'} {kind} file is inside, or damaged"
+
+
+def bad_office(path: str, kind: str) -> str:
     """Why an Office file made as a zip cannot be read as one: "locked by a
     password" (Word, Excel and PowerPoint put it into an old container,
-    LibreOffice says so in its manifest); "" when nothing says so."""
+    LibreOffice says so in its manifest), or that it is no zip; "" when it is
+    one, or for an older non-zip format."""
     import zipfile
-    if os.path.splitext(path)[1].lower() in (".doc", ".dot", ".wbk", ".rtf"):
+    if kind in (".doc", ".dot", ".wbk", ".rtf"):
         return ""
     try:
         with zipfile.ZipFile(path) as z:
@@ -494,7 +499,9 @@ def locked_office(path: str) -> str:
                     and b"encryption-data" in z.read("META-INF/manifest.xml") else "")
     except _BAD_ZIP():
         with open(path, "rb") as f:
-            return "locked by a password" if f.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" and _ENCRYPTED in f.read() else ""
+            if f.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" and _ENCRYPTED in f.read():
+                return "locked by a password"
+        return _not_kind(kind)
 
 
 def _BAD_ZIP() -> tuple[type[Exception], ...]:
@@ -565,8 +572,8 @@ def pages_odf(content: str, kind: str) -> list[str]:
 def xml_parts(path: str, kind: str) -> Parts:
     """Excel's and PowerPoint's own files and LibreOffice's: a part per sheet or slide."""
     import zipfile
-    if (locked := locked_office(path)):
-        return Parts((), locked)
+    if (why := bad_office(path, kind)):
+        return Parts((), why)
     try:
         with zipfile.ZipFile(path) as z:
             held = {i.filename: i for i in z.infolist()}
@@ -589,7 +596,7 @@ def xml_parts(path: str, kind: str) -> Parts:
             else:
                 texts = pages_odf(read("content.xml"), kind)
     except _BAD_ZIP():
-        return Parts((), f"not what an {kind} file is inside, or damaged")
+        return Parts((), _not_kind(kind))
     return Parts(tuple(Part("", x.encode("utf-8", "replace")) for x in texts))
 
 
@@ -657,7 +664,7 @@ def read_parts(path: str, kind: str) -> Parts:
         return zip_parts(path)
     if kind in XML_KINDS:
         return xml_parts(path, kind)
-    return spotlight_parts(path) if kind in SPOTLIGHT_KINDS else word_parts(path)
+    return spotlight_parts(path) if kind in SPOTLIGHT_KINDS else word_parts(path, kind)
 
 
 # ---------------------------------------------------------------------------
@@ -1862,6 +1869,9 @@ def t_word(t: T) -> None:
     if shutil.which("textutil") is None:
         t.write("a.docx", make_zip([("word/document.xml", b"<x/>")]))
         t.has("no textutil: said", t.run("x", "a.docx")[2], "textutil is not here -- it is macOS' own")
+        t.write("pk.docx", b"PK broken")
+        t.is_("a .docx that is no zip: none and a why", t.texts(["pk.docx"]),
+              (0, [("pk.docx", "none not what a .docx file is inside, or damaged", b"")], ""))
         return
     src = t.write("a.txt", "Miete M\u00fcll\n".encode())
     for kind in ("docx", "doc", "rtf", "odt"):
@@ -1870,10 +1880,23 @@ def t_word(t: T) -> None:
     t.is_("Word's and LibreOffice's letters, one page each",
           sorted(t.run("-rn", "--exclude=*.txt", "Miete", ".")[1].splitlines()),
           [f"./{f}:P1.L1:Miete M\u00fcll" for f in ("brief.doc", "brief.docx", "brief.odt", "brief.rtf", "vorlage.ott")])
+    t.write("kaputt.docx", make_zip([("word/document.xml", b"<<<")]))
+    rc, _, e = t.run("Miete", "kaputt.docx")
+    t.is_("a damaged one: textutil's rc 0 is not believed", (rc, "kaputt.docx: no text (textutil rc 0: " in e), (2, True))
     with open(os.path.join(t.tree, "brief.docx"), "rb") as f:
         t.write("halb.docx", f.read()[:900])
-    rc, _, e = t.run("Miete", "halb.docx")
-    t.is_("a damaged one: textutil's rc 0 is not believed", (rc, "halb.docx: no text (textutil rc 0: " in e), (2, True))
+    t.write("pk.docx", b"PK broken")
+    t.write("pk.odt", b"PK broken")
+    t.is_("a .docx or .odt that is no zip: --texts answers none and a why, not plain text",
+          t.texts(["pk.docx", "pk.odt", "halb.docx"]),
+          (0, [
+              ("pk.docx", "none not what a .docx file is inside, or damaged", b""),
+              ("pk.odt", "none not what an .odt file is inside, or damaged", b""),
+              ("halb.docx", "none not what a .docx file is inside, or damaged", b""),
+          ], ""))
+    rc, out, e = t.run("PK", "pk.docx")
+    t.is_("...and grep finds no junk in it, rc 2 with its why",
+          (rc, out, "pk.docx: no text (not what a .docx file is inside, or damaged)" in e), (2, "", True))
 
 
 def t_old_office(t: T) -> None:
@@ -2083,8 +2106,8 @@ def t_texts_version(t: T) -> None:
         f.write(src.replace(old_row, new_row, 1))
     t.is_("editing my-grep changes --version line 1", vline(copy) != v1, True)
 
-    old_way = 'READER_WAY: Final = "1"'
-    new_way = 'READER_WAY: Final = "2"'
+    old_way = f'READER_WAY: Final = "{READER_WAY}"'
+    new_way = f'READER_WAY: Final = "{READER_WAY}-other"'
     assert old_way in src
     with open(copy, "w") as f:
         f.write(src.replace(old_way, new_way, 1).replace(old_row, new_row, 1))
