@@ -1445,22 +1445,29 @@ class T:
         return os.path.join(self.root, "site.conf")
 
     def proc(self, args: Sequence[str], stdin: bytes | None = None,
-             roots: bool = True) -> "subprocess.Popen[bytes]":
+             roots: bool = True, script: str = "") -> "subprocess.Popen[bytes]":
         """The tool in a process of its own, its roots in this check's dir --
         or, roots=False, from the site file: this check's, never the machine's."""
         env = dict(os.environ)
         env["PATH"] = os.path.join(self.root, "bin") + os.pathsep + env.get("PATH", "")
         state, log = (self.state, os.path.join(self.root, "log")) if roots else ("", "")
         return subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", "-c", LOADER, os.path.realpath(__file__),
+            [sys.executable, "-I", "-S", "-B", "-c", LOADER, script or os.path.realpath(__file__),
              state, log, self.site, *args],
             cwd=self.tree, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL)
 
-    def run(self, *args: str, stdin: bytes | None = None, roots: bool = True) -> tuple[int, str, str]:
-        p = self.proc(args, stdin, roots)
+    def run(self, *args: str, stdin: bytes | None = None, roots: bool = True,
+            script: str = "") -> tuple[int, str, str]:
+        p = self.proc(args, stdin, roots, script)
         out, e = p.communicate(stdin)
         return p.returncode, out.decode(errors="surrogateescape"), e.decode(errors="surrogateescape")
+
+    def texts(self, paths: Sequence[str], script: str = "") -> tuple[int, list[tuple[str, str, bytes]], str]:
+        stdin = b"".join(os.fsencode(x) + b"\0" for x in paths)
+        p = self.proc(["--texts"], stdin=stdin, script=script)
+        raw, e = p.communicate(stdin)
+        return p.returncode, parse_texts(raw), e.decode(errors="surrogateescape")
 
     def grep(self, *args: str, stdin: bytes | None = None) -> tuple[int, str]:
         p = subprocess.run([_grep_name(), *args], cwd=self.tree, input=stdin,
@@ -1949,26 +1956,143 @@ def t_way(t: T) -> None:
           (t.run("x", "a.rtf")[2].count("textutil was stopped [-9]"), t.files()), (1, held))
 
 
+def parse_texts(raw: bytes) -> list[tuple[str, str, bytes]]:
+    """Decode `--texts` stdout: `<path> NUL <state> NUL <bytes> NUL <text>`."""
+    rows: list[tuple[str, str, bytes]] = []
+    i = 0
+    while i < len(raw):
+        p = raw.index(b"\0", i)
+        s = raw.index(b"\0", p + 1)
+        n_end = raw.index(b"\0", s + 1)
+        size = int(raw[s + 1:n_end])
+        start = n_end + 1
+        end = start + size
+        if end > len(raw):
+            raise ValueError(f"truncated text: want {size} bytes, got {len(raw) - start}")
+        rows.append((os.fsdecode(raw[i:p]), raw[p + 1:s].decode("utf-8", "replace"), raw[start:end]))
+        i = end
+    return rows
+
+
 def t_texts(t: T) -> None:
     t.write("a.pdf", make_pdf([["eins"], ["zwei"]]))
     t.write("b.csv", b"x;y\n")
     t.write("Schal pdf", make_pdf([["Schal"]]))
-    t.write("neue\nzeile.ods", make_ods([[["Miete"]], []]))
+    t.write("neue\nzeile.ods", make_ods([[["M\u00fcll"]], []]))
     t.write("foto.jpg", b"x")
     t.write("kaputt.pdf", b"x")
-    asked = ["a.pdf", "b.csv", "fort.pdf", "Schal pdf", "neue\nzeile.ods", "foto.jpg", "a.pdf", "kaputt.pdf", "."]
-    want = [("a.pdf", "read", "eins\n\n\fzwei\n\n\f"), ("b.csv", "plain", ""), ("fort.pdf", "gone", ""), ("Schal pdf", "read", "Schal\n\n\f"),
-            ("neue\nzeile.ods", "read", "Miete\n\f\f"), ("foto.jpg", "none not a kind it reads", ""), ("a.pdf", "read", "eins\n\n\fzwei\n\n\f")]
+    os.symlink("fort.pdf", os.path.join(t.tree, "dangling.pdf"))
+    # Delay the first PDF so later ones finish first under parallel reading: order must still hold.
+    real = shutil.which("pdftotext") or "pdftotext"
+    t.wrap_pdftotext(f'case "$1" in */a.pdf) sleep 0.1 ;; esac\nexec {shlex.quote(real)} "$@"\n')
+    asked = ["a.pdf", "b.csv", "fort.pdf", "dangling.pdf", "Schal pdf", "neue\nzeile.ods", "foto.jpg", "a.pdf", "kaputt.pdf", "."]
+    want = [
+        ("a.pdf", "read", b"eins\n\n\fzwei\n\n\f"),
+        ("b.csv", "plain", b""),
+        ("fort.pdf", "gone", b""),
+        ("dangling.pdf", "gone", b""),
+        ("Schal pdf", "read", b"Schal\n\n\f"),
+        ("neue\nzeile.ods", "read", "M\u00fcll\n\f\f".encode()),
+        ("foto.jpg", "none not a kind it reads", b""),
+        ("a.pdf", "read", b"eins\n\n\fzwei\n\n\f"),
+    ]
     for turn in ("read", "kept"):
-        rc, out, e = t.run("--texts", stdin=b"".join(x.encode() + b"\0" for x in asked))
-        rows: list[tuple[str, str, str]] = []
-        while out:
-            path, state, n, out = out.split("\0", 3)
-            rows.append((path, state, out[:int(n)]))
-            out = out[int(n):]
-        t.is_(f"{turn}: every path answered, in the order asked, its pages each ended", (rc, rows[:7], e), (0, want, ""))
-        t.is_(f"{turn}: the why of a damaged one, a folder is none", ([x[:2] for x in rows[7:]][0][1].startswith("none pdftotext rc 1: "), rows[8][1]),
-              (True, "none not a kind it reads"))
+        rc, rows, e = t.texts(asked)
+        t.is_(f"{turn}: every path answered, in the exact order given", (rc, [p for p, _, _ in rows], e), (0, asked, ""))
+        t.is_(f"{turn}: states, byte lengths and page-ended texts", rows[:8], want)
+        t.is_(f"{turn}: damaged PDF gives none+why, folder gives none",
+              (rows[8][0], rows[8][1].startswith("none pdftotext rc 1: "), rows[8][2], rows[9]),
+              ("kaputt.pdf", True, b"", (".", "none not a kind it reads", b"")))
+    rc0, rows0, e0 = t.texts([])
+    t.is_("empty stdin gives empty answer", (rc0, len(rows0), e0), (0, 0, ""))
+
+
+def t_texts_version(t: T) -> None:
+    t.write("a.pdf", make_pdf([["eins"], ["zwei"]]))
+    t.write("b.ods", make_ods([[["M\u00fcll", "850"]], [["zwei"]]]))
+    t.write("c.zip", make_zip([("inner.pdf", make_pdf([["im zip"]])), ("note.txt", b"hallo\n")]))
+    os.symlink("a.pdf", os.path.join(t.tree, "link.pdf"))
+    files = ["a.pdf", "b.ods", "c.zip"]
+
+    def vline(script: str = "") -> str:
+        rc, out, e = t.run("--version", script=script)
+        assert rc == 0 and not e, f"--version failed: rc={rc} e={e!r}"
+        return out.splitlines()[0]
+
+    v1 = vline()
+    rc1, rows1, e1 = t.texts(files)
+    rc2, rows2, e2 = t.texts(files)
+    t.is_("cold and cached runs keep --version line 1 and give identical texts",
+          (rc1, e1, rc2, e2, vline(), rows2, [s for _, s, _ in rows1], all(bool(txt) for _, _, txt in rows1)),
+          (0, "", 0, "", v1, rows1, ["read", "read", "read"], True))
+
+    by_path = {p: (s, txt) for p, s, txt in rows1}
+    shutil.rmtree(t.state)
+    rc3, rows3, e3 = t.texts(["link.pdf", "c.zip", "b.ods", "a.pdf"])
+    t.is_("after clearing cache, reversed order and symlink give the same texts",
+          (rc3, e3, vline(), {p: (s, txt) for p, s, txt in rows3}),
+          (0, "", v1, {"link.pdf": by_path["a.pdf"], **by_path}))
+
+    copy = os.path.join(t.root, "my-grep.copy")
+    shutil.copy(os.path.realpath(__file__), copy)
+    t.is_("an identical copy has the same --version line 1 and texts",
+          (vline(copy), t.texts(files, script=copy)), (v1, (0, rows1, "")))
+
+    # Another pdftotext changing the extracted text must change --version line 1 and re-read.
+    stub = os.path.join(t.root, "bin", "pdftotext")
+
+    def set_pdftotext(body: str, bump_ns: int = 0) -> None:
+        with open(stub, "w") as f:
+            f.write(f"#!/bin/dash\nprintf '%s\\n\\f' {shlex.quote(body)}\n")
+        os.chmod(stub, 0o755)
+        if bump_ns:
+            st = os.stat(stub)
+            os.utime(stub, ns=(st.st_atime_ns, st.st_mtime_ns + bump_ns))
+
+    set_pdftotext("reader one")
+    v_p1 = vline()
+    _, rows_p1, _ = t.texts(["a.pdf", "c.zip"])
+    t.is_("another pdftotext changes --version line 1 and re-reads PDF and zip",
+          (v_p1 != v1, rows_p1[0][2], b"reader one\n" in rows_p1[1][2]),
+          (True, b"reader one\n\f", True))
+
+    set_pdftotext("reader two (longer)")
+    v_p2 = vline()
+    _, rows_p2, _ = t.texts(["a.pdf", "c.zip"])
+    t.is_("a second pdftotext (other size) changes --version line 1 and updates texts",
+          (v_p2 != v_p1, rows_p2[0][2], b"reader two (longer)\n" in rows_p2[1][2]),
+          (True, b"reader two (longer)\n\f", True))
+
+    set_pdftotext("reader tre (longer)", bump_ns=1_000_000)
+    v_p3 = vline()
+    _, rows_p3, _ = t.texts(["a.pdf"])
+    t.is_("a same-size pdftotext with new mtime changes --version line 1 and updates text",
+          (v_p3 != v_p2, rows_p3[0][2]), (True, b"reader tre (longer)\n\f"))
+
+    os.remove(stub)
+    t.is_("back to the original pdftotext: original --version line 1 and original texts",
+          (vline(), t.texts(files)), (v1, (0, rows1, "")))
+
+    # Changing my-grep itself must change --version line 1 (build id, and READER_WAY for re-reading).
+    with open(copy) as f:
+        src = f.read()
+    old_row = 'rows.append("\\t".join(x for x in cells if x) + "\\n")'
+    new_row = 'rows.append(" | ".join(x for x in cells if x) + "\\n")'
+    assert old_row in src
+    with open(copy, "w") as f:
+        f.write(src.replace(old_row, new_row, 1))
+    t.is_("editing my-grep changes --version line 1", vline(copy) != v1, True)
+
+    old_way = 'READER_WAY: Final = "1"'
+    new_way = 'READER_WAY: Final = "2"'
+    assert old_way in src
+    with open(copy, "w") as f:
+        f.write(src.replace(old_way, new_way, 1).replace(old_row, new_row, 1))
+    v_other = vline(copy)
+    rc_other, rows_other, e_other = t.texts(["b.ods"], script=copy)
+    t.is_("raising READER_WAY with new reader logic changes --version line 1 and re-reads",
+          (rc_other, e_other, v_other != v1, rows_other[0][2] != by_path["b.ods"][1], b" | " in rows_other[0][2]),
+          (0, "", True, True, True))
 
 
 def t_cleanup(t: T) -> None:
@@ -2213,7 +2337,9 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("old Excel and PowerPoint, by Spotlight's reader", t_old_office),
     ("a zip: the names in it, and the words of its files", t_zip),
     ("read once more when the reader is another", t_way),
-    ("--texts: the texts for another program", t_texts),
+    # my-docs names the two promises it relies on by their exact test titles.
+    ("my-grep --texts: every path is answered, in the order given, with its state", t_texts),
+    ("my-grep --texts: while the first line of --version stays, an unchanged file has the same text", t_texts_version),
     ("--cleanup <age> [go]", t_cleanup),
     ("--help, --verbose, unknown option, -V", t_face),
     ("--line-buffered: a PDF line at once, into a pipe too", t_line_buffered),
